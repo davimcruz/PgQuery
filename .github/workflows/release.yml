@@ -76,16 +76,9 @@ jobs:
         run: |
           APP="target/PgQuery.app"
           DMG="PgQuery-${VERSION}.dmg"
-          DMG_ROOT="$RUNNER_TEMP/PgQuery-${VERSION}"
-          mkdir -p "$DMG_ROOT"
-          ditto "$APP" "$DMG_ROOT/PgQuery.app"
-          ln -s /Applications "$DMG_ROOT/Applications"
-          hdiutil create -volname "PgQuery ${VERSION}" -srcfolder "$DMG_ROOT" -ov -format UDZO "$DMG"
-          if [ -n "$APPLE_ID" ]; then
-            # Developer ID builds: sign the image, have Apple notarize it (the app
-            # inside is covered), then staple the ticket to the image and the app.
-            codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG"
-            RESULT="$(xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait --output-format json)"
+          # Submits a file to Apple and fails unless it is accepted.
+          notarize() {
+            RESULT="$(xcrun notarytool submit "$1" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait --output-format json)"
             echo "$RESULT"
             STATUS="$(printf '%s' "$RESULT" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("status",""))')"
             if [ "$STATUS" != "Accepted" ]; then
@@ -94,12 +87,27 @@ jobs:
               echo "Notarization status: $STATUS" >&2
               exit 1
             fi
-            xcrun stapler staple "$DMG"
+          }
+          if [ -n "$APPLE_ID" ]; then
+            # Developer ID builds: notarize and staple the app first, so the copy
+            # that goes into the disk image (and the Sparkle zip) carries its ticket
+            # and opens even without a network connection.
+            ditto -c -k --sequesterRsrc --keepParent "$APP" "$RUNNER_TEMP/notarize.zip"
+            notarize "$RUNNER_TEMP/notarize.zip"
             xcrun stapler staple "$APP"
-            xcrun stapler validate "$DMG"
             xcrun stapler validate "$APP"
           fi
-          # Zipped after stapling so Sparkle delivers the stapled app.
+          DMG_ROOT="$RUNNER_TEMP/PgQuery-${VERSION}"
+          mkdir -p "$DMG_ROOT"
+          ditto "$APP" "$DMG_ROOT/PgQuery.app"
+          ln -s /Applications "$DMG_ROOT/Applications"
+          hdiutil create -volname "PgQuery ${VERSION}" -srcfolder "$DMG_ROOT" -ov -format UDZO "$DMG"
+          if [ -n "$APPLE_ID" ]; then
+            codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG"
+            notarize "$DMG"
+            xcrun stapler staple "$DMG"
+            xcrun stapler validate "$DMG"
+          fi
           ditto -c -k --sequesterRsrc --keepParent "$APP" "PgQuery-${VERSION}.zip"
           cp "$DMG" PgQuery.dmg
           codesign --verify --deep --strict "$APP"
