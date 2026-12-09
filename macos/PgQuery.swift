@@ -177,7 +177,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
     private let resultsTableView = ResultsGridView()
     private let filterBar = ResultFilterBar()
     private let detailStack = NSStackView()
-    private var detailPanel: NSVisualEffectView!
+    private var detailPanel: NSView!
     private var detailScrollView: NSScrollView!
     private var sqlScrollView: NSScrollView!
     private let toast = ToastView()
@@ -410,7 +410,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
 
         let sqlTitle = NSTextField(labelWithString: "SQL")
         sqlTitle.font = .boldSystemFont(ofSize: 14)
-        queryView.string = "-- ⌘↩ executa a instrução sob o cursor · ⌘R executa tudo · ⎋ mostra sugestões\nSELECT current_database(), current_user;"
+        queryView.string = "-- ⌘Enter executa a instrução sob o cursor · ⌘R executa tudo · Esc mostra sugestões\nSELECT current_database(), current_user;"
         queryView.delegate = self
         queryView.suggestWhileTyping = UserDefaults.standard.bool(forKey: "pgquery.suggest-while-typing")
         if UserDefaults.standard.object(forKey: "pgquery.editor-font-size") != nil {
@@ -461,11 +461,6 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         emptyState.textColor = .tertiaryLabelColor
         emptyState.alignment = .center
         emptyState.translatesAutoresizingMaskIntoConstraints = false
-        resultScroll.addSubview(emptyState)
-        NSLayoutConstraint.activate([
-            emptyState.centerXAnchor.constraint(equalTo: resultScroll.centerXAnchor),
-            emptyState.centerYAnchor.constraint(equalTo: resultScroll.centerYAnchor, constant: 12),
-        ])
         resultScroll.documentView = resultsTableView
         resultScroll.translatesAutoresizingMaskIntoConstraints = false
         filterBar.onChange = { [weak self] in self?.reloadResults() }
@@ -486,16 +481,9 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         detailScroll.documentView = detailDocument
         detailDocument.addSubview(detailStack)
         detailScroll.translatesAutoresizingMaskIntoConstraints = false
-        detailPanel = NSVisualEffectView()
-        detailPanel.material = .sidebar
-        detailPanel.blendingMode = .withinWindow
-        detailPanel.state = .active
+        let drawerContent = NSView()
+        detailPanel = Glass.surface(containing: drawerContent, cornerRadius: 12, material: .sidebar, border: true)
         detailPanel.translatesAutoresizingMaskIntoConstraints = false
-        detailPanel.wantsLayer = true
-        detailPanel.layer?.cornerRadius = 8
-        detailPanel.layer?.masksToBounds = true
-        detailPanel.layer?.borderWidth = 1
-        detailPanel.layer?.borderColor = NSColor.separatorColor.cgColor
         let drawerTitle = NSTextField(labelWithString: "Detalhes da linha")
         drawerTitle.font = .boldSystemFont(ofSize: 14)
         let closeDrawerButton = PointerButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Fechar detalhes")!, target: self, action: #selector(closeRowDetails(_:)))
@@ -518,8 +506,8 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         drawerHeader.alignment = .centerY
         drawerHeader.distribution = .equalSpacing
         drawerHeader.translatesAutoresizingMaskIntoConstraints = false
-        detailPanel.addSubview(drawerHeader)
-        detailPanel.addSubview(detailScroll)
+        drawerContent.addSubview(drawerHeader)
+        drawerContent.addSubview(detailScroll)
         detailPanel.isHidden = true
         let resultsArea = NSStackView(views: [resultScroll])
         resultsArea.orientation = .horizontal
@@ -606,6 +594,12 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         appShell.addArrangedSubview(root)
         appShell.addArrangedSubview(detailPanel)
         content.addSubview(appShell)
+        // Above the results scroll view (as its subview the clip view covered it).
+        content.addSubview(emptyState)
+        NSLayoutConstraint.activate([
+            emptyState.centerXAnchor.constraint(equalTo: resultScroll.centerXAnchor),
+            emptyState.centerYAnchor.constraint(equalTo: resultScroll.centerYAnchor, constant: 12),
+        ])
         toast.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(toast)
         NSLayoutConstraint.activate([
@@ -647,13 +641,13 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
             detailStack.trailingAnchor.constraint(equalTo: detailDocument.trailingAnchor, constant: -4),
             detailStack.topAnchor.constraint(equalTo: detailDocument.topAnchor, constant: 4),
             detailStack.bottomAnchor.constraint(equalTo: detailDocument.bottomAnchor, constant: -12),
-            drawerHeader.leadingAnchor.constraint(equalTo: detailPanel.leadingAnchor, constant: 20),
-            drawerHeader.trailingAnchor.constraint(equalTo: detailPanel.trailingAnchor, constant: -20),
-            drawerHeader.topAnchor.constraint(equalTo: detailPanel.topAnchor, constant: 18),
-            detailScroll.leadingAnchor.constraint(equalTo: detailPanel.leadingAnchor, constant: 16),
-            detailScroll.trailingAnchor.constraint(equalTo: detailPanel.trailingAnchor, constant: -16),
+            drawerHeader.leadingAnchor.constraint(equalTo: drawerContent.leadingAnchor, constant: 20),
+            drawerHeader.trailingAnchor.constraint(equalTo: drawerContent.trailingAnchor, constant: -20),
+            drawerHeader.topAnchor.constraint(equalTo: drawerContent.topAnchor, constant: 18),
+            detailScroll.leadingAnchor.constraint(equalTo: drawerContent.leadingAnchor, constant: 16),
+            detailScroll.trailingAnchor.constraint(equalTo: drawerContent.trailingAnchor, constant: -16),
             detailScroll.topAnchor.constraint(equalTo: drawerHeader.bottomAnchor, constant: 14),
-            detailScroll.bottomAnchor.constraint(equalTo: detailPanel.bottomAnchor, constant: -16),
+            detailScroll.bottomAnchor.constraint(equalTo: drawerContent.bottomAnchor, constant: -16),
             resultFilters.widthAnchor.constraint(equalTo: main.widthAnchor),
             controls.widthAnchor.constraint(equalTo: main.widthAnchor),
             resultScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 170),
@@ -671,12 +665,15 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         rootDrawerWidthConstraint = root.widthAnchor.constraint(equalTo: appShell.widthAnchor, constant: -352)
         rootFullWidthConstraint.isActive = true
 
+        Glass.modernize(content)
+        updateEmptyState()  // the hint before the first query
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         window.makeFirstResponder(queryView)
     }
 
     private func applyRoundedCorners(_ view: NSView) {
+        if #available(macOS 26.0, *), view is NSButton { return }  // glass buttons shape themselves
         view.wantsLayer = true
         view.layer?.cornerRadius = 8
         view.layer?.masksToBounds = true
