@@ -33,7 +33,17 @@ swift -module-cache-path target/swift-module-cache macos/make-icon.swift "$APP/C
 if [ -n "${SPARKLE_PUBLIC_ED_KEY:-}" ]; then
   /usr/libexec/PlistBuddy -c "Set :SUPublicEDKey ${SPARKLE_PUBLIC_ED_KEY}" "$APP/Contents/Info.plist"
 fi
-if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+if [ -n "${CODESIGN_IDENTITY:-}" ] && security find-identity -p codesigning | grep -F "$CODESIGN_IDENTITY" | grep -q "Developer ID Application"; then
+  # Developer ID: every piece shares the Team ID, so Sparkle's helpers work
+  # with the app's own signature. Sign inside-out with the hardened runtime
+  # and a secure timestamp, both required for notarization.
+  SPARKLE_B="$APP/Contents/Frameworks/Sparkle.framework/Versions/B"
+  for nested in "$SPARKLE_B"/XPCServices/*.xpc "$SPARKLE_B/Autoupdate" "$SPARKLE_B/Updater.app"; do
+    [ -e "$nested" ] && codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$nested"
+  done
+  codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$APP/Contents/Frameworks/Sparkle.framework"
+  codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$APP"
+elif [ -n "${CODESIGN_IDENTITY:-}" ]; then
   # A self-signed certificate has no Team ID. Sparkle's privileged updater
   # helpers enforce matching Team IDs when they are conventionally signed,
   # which makes those helpers unable to talk to this app. Keep the app signed
