@@ -197,8 +197,11 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
     private var lastExecutedOffset = 0
     private var saveSQLWorkItem: DispatchWorkItem?
     private var suggestWhileTypingItem: NSMenuItem?
-    private var resultHeaders: [String] = []
-    private var resultRows: [[String]] = []
+    // The visible-row cache must never outlive the data it indexes: apply()
+    // swaps both before the grid rebuilds its columns, and AppKit asks for
+    // cells of the old rows meanwhile (stale indexes crashed FK navigation).
+    private var resultHeaders: [String] = [] { didSet { cachedResultIndexes = nil } }
+    private var resultRows: [[String]] = [] { didSet { cachedResultIndexes = nil } }
     /// PostgreSQL type name per result column (empty when unknown).
     private var resultTypes: [String] = []
     /// `[schema, table, column]` a result column references, or `[]`.
