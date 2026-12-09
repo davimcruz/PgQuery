@@ -38,7 +38,17 @@ jobs:
           security import "$CERT_PATH" -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple: -s -k "temporary" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH"
-          IDENTITY="$(security find-identity -p codesigning "$KEYCHAIN_PATH" | awk '/PgQuery Release Signing/ { print $2; exit }')"
+          # Apple's Developer ID intermediate is not always on the runner; import it
+          # only when the certificate chain does not validate on its own.
+          if security find-identity -p codesigning "$KEYCHAIN_PATH" | grep -q "Developer ID Application" \
+             && ! security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -q "Developer ID Application"; then
+            curl -fsSL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+            security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$KEYCHAIN_PATH"
+          fi
+          IDENTITY="$(security find-identity -p codesigning "$KEYCHAIN_PATH" | awk '/Developer ID Application/ { print $2; exit }')"
+          if [ -z "$IDENTITY" ]; then
+            IDENTITY="$(security find-identity -p codesigning "$KEYCHAIN_PATH" | awk '/PgQuery Release Signing/ { print $2; exit }')"
+          fi
           if [ -z "$IDENTITY" ]; then echo "No code signing identity imported" >&2; exit 1; fi
           echo "CODESIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
           rm -f "$CERT_PATH"
@@ -58,28 +68,55 @@ jobs:
           PGQUERY_BUILD_NUMBER: ${{ github.run_number }}
           SPARKLE_PUBLIC_ED_KEY: ${{ vars.SPARKLE_PUBLIC_ED_KEY }}
         run: ./build-macos.sh
-      - name: Package app and disk image
+      - name: Package, notarize and staple
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
           APP="target/PgQuery.app"
-          ditto -c -k --sequesterRsrc --keepParent "$APP" "PgQuery-${VERSION}.zip"
+          DMG="PgQuery-${VERSION}.dmg"
           DMG_ROOT="$RUNNER_TEMP/PgQuery-${VERSION}"
           mkdir -p "$DMG_ROOT"
           ditto "$APP" "$DMG_ROOT/PgQuery.app"
           ln -s /Applications "$DMG_ROOT/Applications"
-          hdiutil create -volname "PgQuery ${VERSION}" -srcfolder "$DMG_ROOT" -ov -format UDZO "PgQuery-${VERSION}.dmg"
-          cp "PgQuery-${VERSION}.dmg" PgQuery.dmg
+          hdiutil create -volname "PgQuery ${VERSION}" -srcfolder "$DMG_ROOT" -ov -format UDZO "$DMG"
+          if [ -n "$APPLE_ID" ]; then
+            # Developer ID builds: sign the image, have Apple notarize it (the app
+            # inside is covered), then staple the ticket to the image and the app.
+            codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG"
+            RESULT="$(xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait --output-format json)"
+            echo "$RESULT"
+            STATUS="$(printf '%s' "$RESULT" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("status",""))')"
+            if [ "$STATUS" != "Accepted" ]; then
+              ID="$(printf '%s' "$RESULT" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("id",""))')"
+              xcrun notarytool log "$ID" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID" || true
+              echo "Notarization status: $STATUS" >&2
+              exit 1
+            fi
+            xcrun stapler staple "$DMG"
+            xcrun stapler staple "$APP"
+            xcrun stapler validate "$DMG"
+            xcrun stapler validate "$APP"
+          fi
+          # Zipped after stapling so Sparkle delivers the stapled app.
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "PgQuery-${VERSION}.zip"
+          cp "$DMG" PgQuery.dmg
           codesign --verify --deep --strict "$APP"
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
           SPARKLE_PRIVATE_ED_KEY: ${{ secrets.SPARKLE_PRIVATE_ED_KEY }}
         run: |
           TAG="v${VERSION}"
-          printf '%s\n\n%s\n\n%s\n' \
+          printf '%s\n\n%s\n' \
             '## Download' \
             "Download **PgQuery-${VERSION}.dmg** below, open it, and drag PgQuery.app to the Applications shortcut in the disk image." \
-            'The first launch may require Control-click → Open because the app is signed without an Apple Developer ID and is not notarized.' \
             > "$RUNNER_TEMP/release-notes.md"
+          if [ -z "$APPLE_ID" ]; then
+            printf '\n%s\n' 'The first launch may require Control-click → Open because the app is signed without an Apple Developer ID and is not notarized.' >> "$RUNNER_TEMP/release-notes.md"
+          fi
           gh release create "$TAG" "PgQuery-${VERSION}.zip" "PgQuery-${VERSION}.dmg" PgQuery.dmg --title "PgQuery ${VERSION}" --notes-file "$RUNNER_TEMP/release-notes.md"
           mkdir -p updates
           cp "PgQuery-${VERSION}.zip" updates/
