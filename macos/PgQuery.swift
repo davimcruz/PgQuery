@@ -109,10 +109,17 @@ final class TableListCell: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("table-list-cell")
     private let name = NSTextField(labelWithString: "")
     private let count = NSTextField(labelWithString: "")
+    private let star = NSImageView()
+    private var nameLeading: NSLayoutConstraint!
 
     init() {
         super.init(frame: .zero)
         identifier = Self.identifier
+        star.image = NSImage(systemSymbolName: "star.fill", accessibilityDescription: "Favorita")
+        star.symbolConfiguration = .init(pointSize: 9, weight: .regular)
+        star.contentTintColor = .systemYellow
+        star.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(star)
         name.font = .systemFont(ofSize: 12)
         name.lineBreakMode = .byTruncatingTail
         count.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
@@ -123,8 +130,11 @@ final class TableListCell: NSTableCellView {
         count.setContentHuggingPriority(.required, for: .horizontal)
         for view in [name, count] { view.translatesAutoresizingMaskIntoConstraints = false; addSubview(view) }
         textField = name
+        nameLeading = name.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6)
         NSLayoutConstraint.activate([
-            name.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            nameLeading,
+            star.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            star.centerYAnchor.constraint(equalTo: centerYAnchor),
             name.centerYAnchor.constraint(equalTo: centerYAnchor),
             count.leadingAnchor.constraint(greaterThanOrEqualTo: name.trailingAnchor, constant: 6),
             count.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
@@ -134,9 +144,11 @@ final class TableListCell: NSTableCellView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func configure(name: String, count: String) {
+    func configure(name: String, count: String, pinned: Bool) {
         self.name.stringValue = name
         self.count.stringValue = count
+        star.isHidden = !pinned
+        nameLeading.constant = pinned ? 20 : 6
     }
 
     override var backgroundStyle: NSView.BackgroundStyle {
@@ -156,7 +168,7 @@ struct ResultSnapshot {
 
 @MainActor
 @main
-final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
     private var window: NSWindow!
     private let connectionField = NSTextField()
     private let filterField = NSTextField()
@@ -378,6 +390,9 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         tableListView.dataSource = self
         tableListView.target = self
         tableListView.action = #selector(tableSelected)
+        let sidebarMenu = NSMenu()
+        sidebarMenu.delegate = self  // built per click in menuNeedsUpdate
+        tableListView.menu = sidebarMenu
         let tableScroll = HoverScrollView()
         tableScroll.hasVerticalScroller = true
         tableScroll.hasHorizontalScroller = false
@@ -1028,6 +1043,35 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         tableListView.reloadData()
     }
 
+    /// Right-click on a table: favorite / unfavorite.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === tableListView.menu else { return }
+        menu.removeAllItems()
+        let visible = filteredTables
+        let row = tableListView.clickedRow
+        guard row >= 0, row < visible.count else { return }
+        let pinned = pinnedTables.contains(visible[row])
+        let item = menu.addItem(withTitle: pinned ? "Remover dos favoritos" : "Favoritar", action: #selector(togglePinnedTable(_:)), keyEquivalent: "")
+        item.target = self
+        item.image = NSImage(systemSymbolName: pinned ? "star.slash" : "star", accessibilityDescription: nil)
+        item.representedObject = visible[row]
+    }
+
+    @objc private func togglePinnedTable(_ sender: NSMenuItem) {
+        guard let table = sender.representedObject as? String else { return }
+        if pinnedTables.remove(table) == nil { pinnedTables.insert(table) }
+        UserDefaults.standard.set(pinnedTables.sorted(), forKey: pinnedDefaultsKey)
+        cachedFilteredTables = nil
+        tableListView.reloadData()
+        toast.show(pinnedTables.contains(table) ? "Favoritada · \(displayName(for: table))" : "Removida dos favoritos", symbol: pinnedTables.contains(table) ? "star.fill" : "star.slash", tint: .systemYellow)
+    }
+
+    /// Favorites are kept per database (host + name), never with credentials.
+    private var pinnedDefaultsKey: String {
+        let parts = URLComponents(string: connectionURL)
+        return "pgquery.pinned-tables." + (parts?.host ?? "default") + (parts?.path ?? "")
+    }
+
     @objc private func tableSelected() {
         let visible = filteredTables
         let index = tableListView.selectedRow
@@ -1217,11 +1261,14 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
     /// Cached: the sidebar asks for it once per row and per redraw, and a
     /// database can have thousands of tables.
     private var cachedFilteredTables: [String]?
+    /// Favorite tables (`schema.table`), remembered per database.
+    private var pinnedTables = Set<String>()
 
     private var filteredTables: [String] {
         if let cachedFilteredTables { return cachedFilteredTables }
         let needle = filterField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let result = needle.isEmpty ? tables : tables.filter { displayName(for: $0).localizedCaseInsensitiveContains(needle) }
+        let ordered = pinnedTables.isEmpty ? tables : tables.filter { pinnedTables.contains($0) } + tables.filter { !pinnedTables.contains($0) }
+        let result = needle.isEmpty ? ordered : ordered.filter { displayName(for: $0).localizedCaseInsensitiveContains(needle) }
         cachedFilteredTables = result
         return result
     }
@@ -1271,7 +1318,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
             let cell = (tableView.makeView(withIdentifier: TableListCell.identifier, owner: self) as? TableListCell) ?? TableListCell()
             guard row < visible.count else { return cell }
             let estimate = tableEstimates[visible[row]]
-            cell.configure(name: displayName(for: visible[row]), count: estimate.map { RowEstimate.short($0) } ?? "")
+            cell.configure(name: displayName(for: visible[row]), count: estimate.map { RowEstimate.short($0) } ?? "", pinned: pinnedTables.contains(visible[row]))
             cell.toolTip = estimate.map { visible[row] + "\n" + RowEstimate.long($0) }
             return cell
         }
@@ -1556,6 +1603,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
             tableListView.reloadData()
         case "tables":
             tables = event["items"] as? [String] ?? []
+            pinnedTables = Set(UserDefaults.standard.stringArray(forKey: pinnedDefaultsKey) ?? [])
             cachedFilteredTables = nil
             tableListView.reloadData()
         case "schema":
