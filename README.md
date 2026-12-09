@@ -24,6 +24,8 @@ PgQuery é um cliente desktop para PostgreSQL feito para abrir rápido, ficar le
 - **Resultados legíveis:** datas no formato do seu sistema, `true`/`false` em vez de `t`/`f`, filtros combinados e ordenação por coluna.
 - **Navegação por chave estrangeira:** um clique na seta ao lado de uma FK abre a linha referenciada na outra tabela, com botão de voltar.
 - **Estimativa de linhas** de cada tabela na barra lateral, instantânea mesmo em tabelas enormes.
+- **Tabelas favoritas:** clique com o botão direito numa tabela para favoritá-la; as favoritas ficam no topo da lista, com uma estrela, e são lembradas por banco.
+- **Visual Liquid Glass** no macOS 26 ou mais novo (painéis, botões e sugestões em vidro), com o visual clássico nas versões anteriores.
 - **Atualizações automáticas** com [Sparkle](https://sparkle-project.org).
 - **Código aberto** sob licença MIT.
 
@@ -35,7 +37,7 @@ PgQuery é um cliente desktop para PostgreSQL feito para abrir rápido, ficar le
 
 > O app é assinado com um certificado próprio, sem Apple Developer ID, e **não é notarizado**. Por isso o macOS pede essa confirmação na primeira abertura. As atualizações seguintes pelo Sparkle não repetem o aviso.
 
-**Requisitos:** macOS 12 ou mais novo, em Macs com Apple Silicon (M1 ou posterior).
+**Requisitos:** macOS 12 ou mais novo, em Macs com Apple Silicon (M1 ou posterior). O visual Liquid Glass aparece a partir do macOS 26.
 
 ## Primeiros passos
 
