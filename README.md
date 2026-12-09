@@ -33,9 +33,9 @@ PgQuery é um cliente desktop para PostgreSQL feito para abrir rápido, ficar le
 
 1. [Baixe o `PgQuery.dmg`](https://github.com/davimcruz/PgQuery/releases/latest/download/PgQuery.dmg) (ou escolha uma versão em [Releases](https://github.com/davimcruz/PgQuery/releases)).
 2. Abra o disco e arraste **PgQuery** para **Aplicativos**.
-3. No primeiro uso, clique com o botão direito (ou `Control`+clique) no app e escolha **Abrir**.
+3. Abra o PgQuery normalmente.
 
-> O app é assinado com um certificado próprio, sem Apple Developer ID, e **não é notarizado**. Por isso o macOS pede essa confirmação na primeira abertura. As atualizações seguintes pelo Sparkle não repetem o aviso.
+> O app é **assinado com um certificado Developer ID e notarizado pela Apple**, então o macOS o abre sem avisos de "desenvolvedor não identificado". O desenvolvedor que aparece na assinatura é **SIMPLESOLUTION TECNOLOGIA LTDA**, a empresa do autor. As versões 1.0.7 e anteriores eram autoassinadas e pediam `Control`+clique → **Abrir** na primeira vez.
 
 **Requisitos:** macOS 12 ou mais novo, em Macs com Apple Silicon (M1 ou posterior). O visual Liquid Glass aparece a partir do macOS 26.
 
