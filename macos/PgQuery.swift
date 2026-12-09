@@ -346,8 +346,12 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         settingsButton.bezelStyle = .rounded
         settingsButton.showShortcut("⌘", ",")
         applyRoundedCorners(settingsButton)
+        let connectedSpacer = NSView()  // pushes the button to the right edge
+        connectedSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
         connectedBar.addArrangedSubview(connectionSummaryField)
+        connectedBar.addArrangedSubview(connectedSpacer)
         connectedBar.addArrangedSubview(settingsButton)
+        connectedBar.distribution = .fill
         connectedBar.orientation = .horizontal
         connectedBar.alignment = .centerY
         connectedBar.spacing = 10
