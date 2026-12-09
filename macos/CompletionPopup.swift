@@ -36,16 +36,8 @@ final class CompletionPopup: NSObject, NSTableViewDataSource, NSTableViewDelegat
         panel.hidesOnDeactivate = true
         panel.animationBehavior = .none
 
-        let background = NSVisualEffectView()
-        background.material = .menu
-        background.state = .active
-        background.blendingMode = .behindWindow
-        background.wantsLayer = true
-        background.layer?.cornerRadius = 8
-        background.layer?.masksToBounds = true
-        background.layer?.borderWidth = 0.5
-        background.layer?.borderColor = NSColor.separatorColor.cgColor
-        panel.contentView = background
+        let background = NSView()  // holds the list; drawn on glass below
+        panel.contentView = Glass.surface(containing: background, cornerRadius: 10, material: .menu, blending: .behindWindow)
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("completion"))
         tableView.addTableColumn(column)

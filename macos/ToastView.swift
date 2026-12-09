@@ -3,29 +3,32 @@ import AppKit
 /// Small floating confirmation ("Célula copiada"). The gray note beside the
 /// buttons is easy to miss; this is not, and it does not overwrite it.
 @MainActor
-final class ToastView: NSVisualEffectView {
+final class ToastView: NSView {
     private let label = NSTextField(labelWithString: "")
     private let icon = NSImageView()
     private var hideWork: DispatchWorkItem?
 
     init() {
         super.init(frame: .zero)
-        material = .hudWindow
-        blendingMode = .withinWindow
-        state = .active
-        wantsLayer = true
-        layer?.cornerRadius = 15
-        layer?.masksToBounds = true
         alphaValue = 0
         label.font = .systemFont(ofSize: 13, weight: .medium)
         let stack = NSStackView(views: [icon, label])
         stack.spacing = 7
-        stack.edgeInsets = NSEdgeInsets(top: 8, left: 14, bottom: 8, right: 16)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
+        // Explicit padding (not stack insets) so the glass sizes itself to the text.
+        let content = NSView()
+        content.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor), stack.trailingAnchor.constraint(equalTo: trailingAnchor),
-            stack.topAnchor.constraint(equalTo: topAnchor), stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14), stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 8), stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
+        ])
+        let surface = Glass.surface(containing: content, cornerRadius: 15)
+        surface.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(surface)
+        NSLayoutConstraint.activate([
+            surface.leadingAnchor.constraint(equalTo: leadingAnchor), surface.trailingAnchor.constraint(equalTo: trailingAnchor),
+            surface.topAnchor.constraint(equalTo: topAnchor), surface.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
     }
 
