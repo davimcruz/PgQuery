@@ -172,6 +172,8 @@ do {
     }
     check(run([]) == [0, 1, 2], "no filters")
     check(run([ResultFilter(column: "email", op: .contains, value: "X.COM")]) == [0], "contains is case-insensitive")
+    check([ResultFilter(column: "e\"x", op: .contains, value: "50%_o'k")].sqlCondition == "(\"e\"\"x\"::text ILIKE '%50\\%\\_o''k%')", "filter SQL escapes quotes and wildcards")
+    check([ResultFilter(column: "a", op: .isNull), ResultFilter(column: "b", op: .equals, value: "")].sqlCondition == "(\"a\" IS NULL)", "inactive filters stay out of the WHERE")
     check(run([ResultFilter(column: "active", op: .equals, value: "true")]) == [0, 2], "matches displayed booleans")
     check(run([ResultFilter(column: "active", op: .equals, value: "t"), ResultFilter(column: "score", op: .greaterThan, value: "9")]) == [0, 2], "composite AND + numeric compare")
     check(run([ResultFilter(column: "email", op: .isNull)]) == [2], "is null")

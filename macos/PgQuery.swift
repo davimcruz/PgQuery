@@ -463,7 +463,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         emptyState.translatesAutoresizingMaskIntoConstraints = false
         resultScroll.documentView = resultsTableView
         resultScroll.translatesAutoresizingMaskIntoConstraints = false
-        filterBar.onChange = { [weak self] in self?.reloadResults() }
+        filterBar.onChange = { [weak self] in self?.filtersChanged() }
         let resultFilters = filterBar.view
         detailStack.orientation = .vertical
         detailStack.alignment = .leading
@@ -1373,6 +1373,24 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         resultSortColumn = nil
     }
 
+    private var filterQueryItem: DispatchWorkItem?
+
+    /// A table opened from the sidebar is only a 500-row preview, so its
+    /// filters are sent to PostgreSQL (debounced) to search every row.
+    private func filtersChanged() {
+        reloadResults()
+        guard let table = previewTable, !hasExecutedQuery else { return }
+        filterQueryItem?.cancel()
+        let condition = filterBar.filters.sqlCondition
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.setRunning(true)
+            table.withCString { name in condition.withCString { pg_select_table_where(name, $0) } }
+        }
+        filterQueryItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
+    }
+
     private func reloadResults() {
         cachedResultIndexes = nil
         // EXPLAIN output reads better as plain text than as a one-column grid.
@@ -1614,7 +1632,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
             apply(ResultSnapshot(headers: event["headers"] as? [String] ?? [], types: event["types"] as? [String] ?? [],
                                  foreignKeys: event["foreign_keys"] as? [[String]] ?? [], rows: event["rows"] as? [[String]] ?? [],
                                  note: event["note"] as? String ?? "", selectedRow: nil))
-            if kind == "table_preview", let table = previewTable, let estimate = tableEstimates[table], estimate >= 0 {
+            if kind == "table_preview", filterBar.filters.sqlCondition.isEmpty, let table = previewTable, let estimate = tableEstimates[table], estimate >= 0 {
                 resultNote.stringValue = "Mostrando \(resultRows.count) · tabela com \(RowEstimate.long(estimate))"
             }
             if openDetailsOnNextResult {
