@@ -58,6 +58,28 @@ struct ResultFilter: Equatable {
         }
     }
 
+    /// The same filter as a PostgreSQL condition, so it can search a whole
+    /// table instead of only the rows already loaded.
+    var sqlCondition: String {
+        let column = "\"" + self.column.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        let text = column + "::text"
+        let needle = value.trimmingCharacters(in: .whitespaces)
+        func literal(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "''") + "'" }
+        let escaped = needle.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_")
+        switch op {
+        case .isNull: return "\(column) IS NULL"
+        case .isNotNull: return "\(column) IS NOT NULL"
+        case .contains: return "\(text) ILIKE \(literal("%" + escaped + "%"))"
+        case .notContains: return "\(text) NOT ILIKE \(literal("%" + escaped + "%"))"
+        case .startsWith: return "\(text) ILIKE \(literal(escaped + "%"))"
+        case .endsWith: return "\(text) ILIKE \(literal("%" + escaped))"
+        case .equals: return "lower(\(text)) = lower(\(literal(needle)))"
+        case .notEquals: return "lower(\(text)) <> lower(\(literal(needle)))"
+        case .greaterThan: return "\(column) > \(literal(needle))"
+        case .lessThan: return "\(column) < \(literal(needle))"
+        }
+    }
+
     /// Numbers compare numerically; anything else (ISO dates included)
     /// compares as text, which orders ISO timestamps correctly.
     static func compare(_ left: String, _ right: String) -> ComparisonResult {
@@ -67,6 +89,9 @@ struct ResultFilter: Equatable {
 }
 
 extension Array where Element == ResultFilter {
+    /// WHERE condition for the active filters (empty when none is active).
+    var sqlCondition: String { filter(\.isActive).map { "(\($0.sqlCondition))" }.joined(separator: " AND ") }
+
     /// Indexes of the rows that pass every active filter.
     func apply(headers: [String], rows: [[String]], display: (_ raw: String, _ column: Int) -> String) -> [Int] {
         let active: [(Int, ResultFilter)] = compactMap { filter in
