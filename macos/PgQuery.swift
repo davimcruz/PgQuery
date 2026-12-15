@@ -1176,6 +1176,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
 
     /// Clears the grid before a new query; filters stay so a re-run keeps them.
     private func resetResults() {
+        filterQueryItem?.cancel()
         resultHeaders = []
         resultRows = []
         resultTypes = []
@@ -1291,7 +1292,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         var indexes = filterBar.filters.apply(headers: resultHeaders, rows: resultRows) { [valueFormatter, resultTypes] raw, column in
             valueFormatter.display(raw, type: column < resultTypes.count ? resultTypes[column] : nil)
         }
-        if let column = resultSortColumn {
+        if hasExecutedQuery, let column = resultSortColumn {
             indexes.sort { left, right in
                 guard column < resultRows[left].count, column < resultRows[right].count else { return left < right }
                 let comparison = resultRows[left][column].localizedStandardCompare(resultRows[right][column])
@@ -1370,7 +1371,6 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
             resultsTableView.addTableColumn(column)
         }
         filterBar.setHeaders(resultHeaders)
-        resultSortColumn = nil
     }
 
     private var filterQueryItem: DispatchWorkItem?
@@ -1379,16 +1379,30 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
     /// filters are sent to PostgreSQL (debounced) to search every row.
     private func filtersChanged() {
         reloadResults()
+        refreshTablePreview(debounced: true)
+    }
+
+    private func refreshTablePreview(debounced: Bool) {
         guard let table = previewTable, !hasExecutedQuery else { return }
         filterQueryItem?.cancel()
         let condition = filterBar.filters.sqlCondition
+        let column = resultSortColumn.flatMap { $0 < resultHeaders.count ? resultHeaders[$0] : nil }
+        let ascending = resultSortAscending
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.setRunning(true)
-            table.withCString { name in condition.withCString { pg_select_table_where(name, $0) } }
+            table.withCString { name in
+                condition.withCString { condition in
+                    if let column {
+                        column.withCString { pg_select_table_sorted(name, condition, $0, ascending) }
+                    } else {
+                        pg_select_table_sorted(name, condition, nil, ascending)
+                    }
+                }
+            }
         }
         filterQueryItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (debounced ? 0.35 : 0), execute: item)
     }
 
     private func reloadResults() {
@@ -1418,6 +1432,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         resultSortColumn = index
         resultSortAscending = descriptor.ascending
         reloadResults()
+        refreshTablePreview(debounced: false)
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
@@ -1537,12 +1552,16 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
     }
 
     private func apply(_ snapshot: ResultSnapshot) {
+        let columnsChanged = resultHeaders != snapshot.headers
         resultHeaders = snapshot.headers
         resultTypes = snapshot.types
         resultForeignKeys = snapshot.foreignKeys
         resultRows = snapshot.rows
         resultNote.stringValue = snapshot.note
-        configureResultColumns()
+        if columnsChanged {
+            resultSortColumn = nil
+            configureResultColumns()
+        }
         reloadResults()
     }
 

@@ -441,19 +441,25 @@ pub extern "C" fn pg_query(value: *const c_char) {
 }
 
 #[no_mangle]
-pub extern "C" fn pg_select_table(value: *const c_char) { select_table(value, std::ptr::null()); }
+pub extern "C" fn pg_select_table(value: *const c_char) { select_table(value, std::ptr::null(), std::ptr::null(), true); }
 
 /// Same as `pg_select_table`, narrowed by a WHERE condition built by the UI
 /// so filters search the whole table, not only the rows already loaded.
 #[no_mangle]
-pub extern "C" fn pg_select_table_where(value: *const c_char, condition: *const c_char) { select_table(value, condition); }
+pub extern "C" fn pg_select_table_where(value: *const c_char, condition: *const c_char) { select_table(value, condition, std::ptr::null(), true); }
 
-fn select_table(value: *const c_char, condition: *const c_char) {
+#[no_mangle]
+pub extern "C" fn pg_select_table_sorted(value: *const c_char, condition: *const c_char, column: *const c_char, ascending: bool) {
+    select_table(value, condition, column, ascending);
+}
+
+fn select_table(value: *const c_char, condition: *const c_char, column: *const c_char, ascending: bool) {
     let Some(table) = (unsafe { read_string(value) }) else { return; };
     let (schema, name) = table.split_once('.').unwrap_or(("public", &table));
     let quote = |part: &str| format!("\"{}\"", part.replace('"', "\"\""));
     let filter = unsafe { read_string(condition) }.filter(|c| !c.is_empty()).map(|c| format!(" WHERE {c}")).unwrap_or_default();
-    let sql = format!("SELECT * FROM {}.{}{filter} LIMIT {MAX_ROWS}", quote(schema), quote(name));
+    let order = unsafe { read_string(column) }.map(|column| format!(" ORDER BY {} {}", quote(&column), if ascending { "ASC" } else { "DESC" })).unwrap_or_default();
+    let sql = format!("SELECT * FROM {}.{}{filter}{order} LIMIT {MAX_ROWS}", quote(schema), quote(name));
     let _ = backend().tx.send(Request::Query { sql, preview: true });
 }
 
