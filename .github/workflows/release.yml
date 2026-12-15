@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-26  # Xcode 26 SDK: standard controls adopt Liquid Glass
+    runs-on: [self-hosted, macOS, ARM64, pgquery-macos]  # PgQuery runner on the local Mac
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,7 +37,15 @@ jobs:
           security unlock-keychain -p "temporary" "$KEYCHAIN_PATH"
           security import "$CERT_PATH" -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple: -s -k "temporary" "$KEYCHAIN_PATH"
-          security list-keychains -d user -s "$KEYCHAIN_PATH"
+          # Preserve the Mac's existing keychain search list for other apps.
+          security list-keychains -d user > "$RUNNER_TEMP/pgquery-keychains.txt"
+          existing_keychains=()
+          while IFS= read -r line; do
+            line="${line#*\"}"
+            line="${line%\"*}"
+            existing_keychains+=("$line")
+          done < "$RUNNER_TEMP/pgquery-keychains.txt"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "${existing_keychains[@]}"
           # Apple's Developer ID intermediate is not always on the runner; import it
           # only when the certificate chain does not validate on its own.
           if security find-identity -p codesigning "$KEYCHAIN_PATH" | grep -q "Developer ID Application" \
@@ -144,3 +152,18 @@ jobs:
             git commit -m "Publish Sparkle appcast for v${VERSION}"
             git push origin HEAD:main
           fi
+      - name: Restore keychains
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/pgquery-keychains.txt" ]; then
+            existing_keychains=()
+            while IFS= read -r line; do
+              line="${line#*\"}"
+              line="${line%\"*}"
+              existing_keychains+=("$line")
+            done < "$RUNNER_TEMP/pgquery-keychains.txt"
+            security list-keychains -d user -s "${existing_keychains[@]}"
+            rm -f "$RUNNER_TEMP/pgquery-keychains.txt"
+          fi
+          security delete-keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/signing.p12" "$RUNNER_TEMP/sparkle_ed25519"
