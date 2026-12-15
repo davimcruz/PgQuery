@@ -3,13 +3,13 @@
     <channel>
         <title>PgQuery</title>
         <item>
-            <title>1.0.10</title>
-            <pubDate>Fri, 11 Dec 2026 02:52:13 +0000</pubDate>
-            <sparkle:version>24</sparkle:version>
-            <sparkle:shortVersionString>1.0.10</sparkle:shortVersionString>
+            <title>1.0.12</title>
+            <pubDate>Tue, 15 Dec 2026 12:36:27 -0300</pubDate>
+            <sparkle:version>26</sparkle:version>
+            <sparkle:shortVersionString>1.0.12</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>12.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/davimcruz/PgQuery/releases/download/v1.0.10/PgQuery-1.0.10.zip" length="3192881" type="application/octet-stream" sparkle:edSignature="nipG4LZZCCqvIcViWPIiJdQuYWgBhe+Wo/lqN6n7lyKYOmuTfHsGzDk+3szHhT9pRr6XCLCEyvCS//WTUCnZBQ=="/>
+            <enclosure url="https://github.com/davimcruz/PgQuery/releases/download/v1.0.12/PgQuery-1.0.12.zip" length="3291655" type="application/octet-stream" sparkle:edSignature="3a8xT2QxTYZD20167HzYoQ5YSv2GJ53jF0nYdlJkhZ1cd9apk+RrYX58o6/Tp8jck3i36XqeFlE7ze4UISlBCQ=="/>
         </item>
     </channel>
 </rss>
