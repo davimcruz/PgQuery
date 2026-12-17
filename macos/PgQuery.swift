@@ -328,6 +328,9 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
             backing: .buffered,
             defer: false
         )
+        // The app keeps this window after the user closes it; AppKit must not
+        // release it behind Swift's strong reference.
+        window.isReleasedWhenClosed = false
         window.title = "PgQuery"
         window.contentMinSize = NSSize(width: 920, height: 560)
         window.acceptsMouseMovedEvents = true
@@ -1250,6 +1253,11 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         }
         saveSQLWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { window.makeKeyAndOrderFront(nil) }
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
