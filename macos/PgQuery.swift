@@ -676,6 +676,9 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
     }
 
     private func applyRoundedCorners(_ view: NSView) {
+        // AppKit draws and clips the field editor and selection itself. Masking
+        // its layer cuts off the highlight when a long value is selected.
+        if view is NSTextField { return }
         if #available(macOS 26.0, *), view is NSButton { return }  // glass buttons shape themselves
         view.wantsLayer = true
         view.layer?.cornerRadius = 8
@@ -891,7 +894,6 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         let cancelButton = PointerButton(title: "Cancelar", target: self, action: #selector(closeSettings(_:)))
         cancelButton.bezelStyle = .rounded
         cancelButton.keyEquivalent = "\u{1b}"
-        cancelButton.showShortcut("⎋")
         let saveButton = PointerButton(title: "Salvar e reconectar", target: self, action: #selector(saveConnectionSettings(_:)))
         saveButton.bezelStyle = .rounded
         saveButton.keyEquivalent = "\r"
