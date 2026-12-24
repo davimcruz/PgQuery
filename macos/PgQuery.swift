@@ -533,10 +533,11 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         clearResultsButton = clearButton
         clearButton.bezelStyle = .rounded
         clearButton.showShortcut("⌘", "K")
-        let copyButton = PointerButton(title: "Copiar resultado", target: self, action: #selector(copyResults))
+        let copyButton = PointerButton(title: "Exportar", target: self, action: #selector(showExportMenu(_:)))
         copyResultsButton = copyButton
         copyButton.bezelStyle = .rounded
-        copyButton.showShortcut("⇧", "⌘", "C")
+        copyButton.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)
+        copyButton.imagePosition = .imageTrailing
         clearButton.isHidden = true
         copyButton.isHidden = true
         [runButton, runStatementButton, clearButton, copyButton].forEach(applyRoundedCorners)
@@ -760,7 +761,9 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         }
         _ = add("Executar instrução atual", #selector(runCurrentStatement), "\r", target: self)
         _ = add("Executar tudo (ou seleção)", #selector(runQuery), "r", target: self)
-        _ = add("Copiar resultado", #selector(copyResults), "c", [.command, .shift], target: self)
+        let exportItem = NSMenuItem(title: "Exportar resultado", action: nil, keyEquivalent: "")
+        exportItem.submenu = makeExportMenu()
+        sqlMenu.addItem(exportItem)
         _ = add("Limpar resultado", #selector(clearResults), "k", target: self)
         sqlMenu.addItem(.separator())
         // ⎋ / ⌃Space are handled by the editor itself: a menu shortcut on ⎋
@@ -1202,19 +1205,60 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         clearResultsButton?.isHidden = !hasExecutedQuery
     }
 
-    @objc private func copyResults() {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        if resultScrollView.documentView === planView {
-            pasteboard.setString(planView.planText, forType: .string)
-            toast.show("Plano copiado")
-            return
+    private func makeExportMenu() -> NSMenu {
+        let menu = NSMenu()
+        for (title, symbol, action) in [("Copiar como Markdown", "doc.on.doc", #selector(exportMarkdown)),
+                                        ("Copiar como JSON", "doc.on.doc", #selector(exportJSON)),
+                                        ("Copiar como CSV", "doc.on.doc", #selector(exportCSVToClipboard)),
+                                        ("Baixar CSV", "arrow.down.to.line", #selector(exportCSVToFile))] {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         }
-        let lines = ([resultHeaders] + resultRows).map { row in
-            row.map { $0.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ") }.joined(separator: "\t")
+        return menu
+    }
+
+    @objc private func showExportMenu(_ sender: NSButton) {
+        makeExportMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: sender.isFlipped ? sender.bounds.maxY + 4 : -4), in: sender)
+    }
+
+    /// Rows as shown after filters and sorting, in grid order.
+    private var exportRows: [[String]] { filteredResultIndexes.map { resultRows[$0] } }
+
+    private func copyToPasteboard(_ text: String, _ message: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        toast.show(message)
+    }
+
+    @objc private func exportMarkdown() {
+        let rows = filteredResultIndexes.map { index in
+            resultRows[index].enumerated().map { valueFormatter.display($0.element, type: $0.offset < resultTypes.count ? resultTypes[$0.offset] : nil) }
         }
-        pasteboard.setString(lines.joined(separator: "\n"), forType: .string)
-        toast.show("Resultado copiado")
+        copyToPasteboard(MarkdownTable.make(headers: resultHeaders, rows: rows), "Resultado copiado como Markdown")
+    }
+
+    @objc private func exportJSON() {
+        copyToPasteboard(ResultExport.json(headers: resultHeaders, rows: exportRows), "Resultado copiado como JSON")
+    }
+
+    @objc private func exportCSVToClipboard() {
+        copyToPasteboard(ResultExport.csv(headers: resultHeaders, rows: exportRows), "Resultado copiado como CSV")
+    }
+
+    @objc private func exportCSVToFile() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.nameFieldStringValue = (previewTable.map(displayName(for:)) ?? "resultado") + ".csv"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        // The BOM makes Excel read accents as UTF-8.
+        let csv = "\u{FEFF}" + ResultExport.csv(headers: resultHeaders, rows: exportRows)
+        do {
+            try csv.write(to: url, atomically: true, encoding: .utf8)
+            toast.show("CSV salvo · \(url.lastPathComponent)")
+        } catch {
+            toast.show("Não foi possível salvar o CSV")
+        }
     }
 
     @objc private func slowTimer(_ timer: Timer) {
