@@ -193,5 +193,10 @@ do {
     check(table == "| id | nota |\n| --- | --- |\n| 1 | a\\|b |\n| 2 | linha1<br>linha2 |", "markdown table: \(table.debugDescription)")
 }
 
+// MARK: Export
+check(ResultExport.csv(headers: ["a", "b"], rows: [["x,y", "say \"hi\""], ["NULL", "1"]]) == "a,b\r\n\"x,y\",\"say \"\"hi\"\"\"\r\n,1\r\n", "CSV quotes fields and empties NULL")
+check(ResultExport.json(headers: ["id", "n"], rows: [["1", "NULL"]]) == "[\n  {\n    \"id\": \"1\",\n    \"n\": null\n  }\n]", "JSON keeps column order and null")
+check(ResultExport.json(headers: ["id"], rows: []) == "[]", "empty JSON result")
+
 print(failures == 0 ? "✓ \(passed) checks passed" : "\(failures) failed, \(passed) passed")
 exit(failures == 0 ? 0 : 1)
