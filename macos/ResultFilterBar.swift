@@ -56,6 +56,14 @@ final class ResultFilterBar: NSObject, NSSearchFieldDelegate {
         summary.stringValue = active > 0 ? "\(visible) de \(total) linhas" : ""
     }
 
+    /// Brings back the filters of another tab.
+    func restore(_ filters: [ResultFilter], headers: [String]) {
+        self.headers = headers
+        self.filters = filters
+        rebuildRows()
+        updateEnabled()
+    }
+
     func removeAll() {
         filters = []
         rebuildRows()
