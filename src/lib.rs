@@ -14,8 +14,10 @@ use std::{
 };
 use tokio_postgres::SimpleQueryMessage;
 
-const MAX_ROWS: usize = 500;
-const MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
+/// Catalog queries read everything; user queries pass their own row limit.
+const CATALOG_ROWS: usize = 1_000_000;
+/// Memory budget per 500 rows requested.
+const BYTES_PER_PAGE: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]
 struct EncryptionOnlyVerifier {
@@ -67,8 +69,20 @@ impl ServerCertVerifier for EncryptionOnlyVerifier {
     }
 }
 
-enum Request { Connect(String), Query { sql: String, preview: bool } }
-enum Event { Status(String), Tables(Vec<String>), Schema(Vec<Vec<String>>), TableStats(Vec<Vec<String>>), Results { preview: bool, headers: Vec<String>, types: Vec<String>, foreign_keys: Vec<Vec<String>>, rows: Vec<Vec<String>>, note: String }, Error(String), QueryError(String) }
+enum Request {
+    Connect(Connection),
+    /// `id` comes back with the answer so the UI can route it. `guarded`
+    /// runs inside a read-only transaction (used to re-run for more rows).
+    Query { id: u64, sql: String, limit: usize, guarded: bool },
+}
+
+#[derive(Clone)]
+struct Connection { url: String, read_only: bool }
+
+/// What is needed to cancel the running statement from another thread; the
+/// worker itself is blocked while a query runs.
+static CANCEL: Mutex<Option<(tokio_postgres::CancelToken, tokio_postgres_rustls::MakeRustlsConnect)>> = Mutex::new(None);
+enum Event { Status(String), Tables(Vec<String>), Schema(Vec<Vec<String>>), TableStats(Vec<Vec<String>>), Results { id: u64, total: usize, headers: Vec<String>, types: Vec<String>, foreign_keys: Vec<Vec<String>>, rows: Vec<Vec<String>>, note: String }, Error(String), QueryError { id: u64, text: String } }
 
 fn json_quote(value: &str) -> String {
     let mut output = String::with_capacity(value.len() + 2);
@@ -143,7 +157,8 @@ fn backend() -> &'static Backend {
 
 /// Opens a connection, loads the catalog and reports progress as events.
 /// Returns whether the connection was established.
-fn connect(runtime: &tokio::runtime::Runtime, connection_string: &str, events: &Sender<Event>, client: &mut Option<tokio_postgres::Client>, foreign_keys: &mut ForeignKeys) -> bool {
+fn connect(runtime: &tokio::runtime::Runtime, target: &Connection, events: &Sender<Event>, client: &mut Option<tokio_postgres::Client>, foreign_keys: &mut ForeignKeys) -> bool {
+        let connection_string = target.url.as_str();
         let result = runtime.block_on(async {
             let _ = rustls::crypto::ring::default_provider().install_default();
             let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -174,8 +189,14 @@ fn connect(runtime: &tokio::runtime::Runtime, connection_string: &str, events: &
                 tls_config.dangerous().set_certificate_verifier(Arc::new(EncryptionOnlyVerifier { provider }));
             }
             let connector = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config);
-            let (client, connection) = config.connect(connector).await?;
+            let (client, connection) = config.connect(connector.clone()).await?;
             tokio::spawn(async move { if let Err(error) = connection.await { eprintln!("Postgres connection: {error}"); } });
+            if target.read_only {
+                // Set on the session (not as a startup option, which poolers
+                // reject), so it also applies after an automatic reconnect.
+                client.batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY").await?;
+            }
+            if let Ok(mut cancel) = CANCEL.lock() { *cancel = Some((client.cancel_token(), connector)); }
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((client, encryption_only))
         });
         match result {
@@ -197,7 +218,7 @@ fn connect(runtime: &tokio::runtime::Runtime, connection_string: &str, events: &
                         };
                         emit(events, Event::Status(connected_status.into()));
                     }
-                    Err(error) => { emit(events, Event::QueryError(error)); }
+                    Err(error) => { emit(events, Event::QueryError { id: 0, text: error }); }
                 }
                 true
             }
@@ -237,35 +258,45 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>) {
     };
     let mut client: Option<tokio_postgres::Client> = None;
     // Remembered so a dropped connection can be reopened without the user.
-    let mut last_connection: Option<String> = None;
+    let mut last_connection: Option<Connection> = None;
     let mut last_used = Instant::now();
     // (table oid, column number) → [schema, table, column] it references.
     let mut foreign_keys: ForeignKeys = HashMap::new();
     while let Ok(request) = requests.recv() {
         match request {
-            Request::Connect(connection_string) => {
-                connect(&runtime, &connection_string, &events, &mut client, &mut foreign_keys);
-                last_connection = Some(connection_string);
+            Request::Connect(target) => {
+                if let Ok(mut cancel) = CANCEL.lock() { *cancel = None; }
+                client = None;
+                foreign_keys.clear();
+                if target.url.is_empty() { last_connection = None; continue; }
+                connect(&runtime, &target, &events, &mut client, &mut foreign_keys);
+                last_connection = Some(target);
                 last_used = Instant::now();
             }
-            Request::Query { sql, preview } => {
-                if client.is_none() { emit(&events, Event::Error("Conecte-se a um banco primeiro.".into())); continue; }
+            Request::Query { id, sql, limit, guarded } => {
                 // The server may have closed an idle connection (or the Mac
                 // slept): reopen it transparently before running the query.
-                if let Some(connection_string) = &last_connection {
-                    if !is_alive(&runtime, client.as_ref().unwrap(), last_used)
-                        && !connect(&runtime, connection_string, &events, &mut client, &mut foreign_keys) { continue; }
+                if let Some(target) = &last_connection {
+                    let alive = client.as_ref().is_some_and(|open| is_alive(&runtime, open, last_used));
+                    if !alive && !connect(&runtime, target, &events, &mut client, &mut foreign_keys) { continue; }
                 }
-                let Some(open) = client.as_ref() else { continue; };
+                let Some(open) = client.as_ref() else { emit(&events, Event::Error("Conecte-se a um banco primeiro.".into())); continue; };
+                if guarded {
+                    if let Err(error) = runtime.block_on(open.batch_execute("BEGIN READ ONLY")) {
+                        emit(&events, Event::QueryError { id, text: postgres_error(&error) });
+                        continue;
+                    }
+                }
                 // The describe round trip is pipelined with the query itself.
-                let (outcome, statement) = runtime.block_on(futures_util::future::join(run_query(open, &sql), describe(open, &sql)));
+                let (outcome, statement) = runtime.block_on(futures_util::future::join(run_query(open, &sql, limit), describe(open, &sql)));
+                if guarded { let _ = runtime.block_on(open.batch_execute("ROLLBACK")); }
                 last_used = Instant::now();
                 match outcome {
-                    Ok((headers, rows, note)) => {
-                        let (types, fks) = column_metadata(statement, headers.len(), &foreign_keys);
-                        emit(&events, Event::Results { preview, headers, types, foreign_keys: fks, rows, note });
+                    Ok(output) => {
+                        let (types, fks) = column_metadata(statement, output.headers.len(), &foreign_keys);
+                        emit(&events, Event::Results { id, total: output.total, headers: output.headers, types, foreign_keys: fks, rows: output.rows, note: output.command });
                         // Keep the sidebar and autocomplete in sync after DDL.
-                        if !preview && changes_schema(&sql) {
+                        if changes_schema(&sql) {
                             match load_catalog(&runtime, open, &events) {
                                 Ok(keys) => foreign_keys = keys,
                                 Err(error) => eprintln!("Catalog reload: {error}"),
@@ -277,10 +308,10 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>) {
                         // may or may not have been executed, so it is not
                         // retried: reconnect for the next one and say so.
                         if open.is_closed() {
-                            emit(&events, Event::QueryError(format!("{error}\n\nA conexão com o banco caiu durante a consulta e foi restabelecida. Execute novamente se for seguro repetir.")));
-                            if let Some(connection_string) = &last_connection { connect(&runtime, connection_string, &events, &mut client, &mut foreign_keys); }
+                            emit(&events, Event::QueryError { id, text: format!("{error}\n\nA conexão com o banco caiu durante a consulta e foi restabelecida. Execute novamente se for seguro repetir.") });
+                            if let Some(target) = &last_connection { connect(&runtime, target, &events, &mut client, &mut foreign_keys); }
                         } else {
-                            emit(&events, Event::QueryError(error));
+                            emit(&events, Event::QueryError { id, text: error });
                         }
                     }
                 }
@@ -289,12 +320,21 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>) {
     }
 }
 
-type QueryOutput = (Vec<String>, Vec<Vec<String>>, String);
+#[derive(Default)]
+struct QueryOutput {
+    headers: Vec<String>,
+    rows: Vec<Vec<String>>,
+    /// Rows the server returned, including the ones not kept.
+    total: usize,
+    /// "N linha(s) afetada(s)" for statements without a result set.
+    command: String,
+}
 
 /// Runs a statement with the simple protocol (so every value arrives as
-/// text), keeping at most MAX_ROWS rows / MAX_RESULT_BYTES in memory while
-/// still counting the rest.
-async fn run_query(client: &tokio_postgres::Client, sql: &str) -> Result<QueryOutput, String> {
+/// text), keeping at most `limit` rows (and a byte budget that grows with it)
+/// in memory while still counting the rest.
+async fn run_query(client: &tokio_postgres::Client, sql: &str, limit: usize) -> Result<QueryOutput, String> {
+    let max_bytes = BYTES_PER_PAGE.saturating_mul(limit.div_ceil(500).max(1));
     let stream = client.simple_query_raw(sql).await.map_err(|e| postgres_error(&e))?;
     pin_mut!(stream);
     let mut headers = Vec::new();
@@ -307,10 +347,10 @@ async fn run_query(client: &tokio_postgres::Client, sql: &str) -> Result<QueryOu
             SimpleQueryMessage::Row(row) => {
                 if headers.is_empty() { headers = row.columns().iter().map(|column| column.name().to_owned()).collect(); }
                 total += 1;
-                if rows.len() < MAX_ROWS && bytes < MAX_RESULT_BYTES {
+                if rows.len() < limit && bytes < max_bytes {
                     let values: Vec<String> = (0..row.len()).map(|i| row.get(i).unwrap_or("NULL").to_owned()).collect();
                     bytes += values.iter().map(String::len).sum::<usize>();
-                    if bytes <= MAX_RESULT_BYTES { rows.push(values); }
+                    if bytes <= max_bytes { rows.push(values); }
                 }
             }
             SimpleQueryMessage::CommandComplete(count) => command = format!("{count} linha(s) afetada(s)"),
@@ -318,9 +358,8 @@ async fn run_query(client: &tokio_postgres::Client, sql: &str) -> Result<QueryOu
             _ => {}
         }
     }
-    let note = if total > rows.len() { format!("Mostrando {} de {total} linhas (limite de memória atingido).", rows.len()) }
-        else if headers.is_empty() && !command.is_empty() { command } else { format!("{} linha(s)", rows.len()) };
-    Ok((headers, rows, note))
+    if !headers.is_empty() { command.clear(); }
+    Ok(QueryOutput { headers, rows, total, command })
 }
 
 /// Loads tables for the sidebar and the full column catalog (schema, relation,
@@ -356,17 +395,17 @@ fn load_catalog(runtime: &tokio::runtime::Runtime, client: &tokio_postgres::Clie
     // Pipelined on the one connection: one round trip instead of four,
     // which matters on remote databases.
     let (tables, estimates, columns, foreign_keys) = runtime.block_on(futures_util::future::join4(
-        run_query(client, TABLES), run_query(client, ESTIMATES), run_query(client, COLUMNS), run_query(client, FOREIGN_KEYS),
+        run_query(client, TABLES, CATALOG_ROWS), run_query(client, ESTIMATES, CATALOG_ROWS), run_query(client, COLUMNS, CATALOG_ROWS), run_query(client, FOREIGN_KEYS, CATALOG_ROWS),
     ));
-    let (_, rows, _) = tables?;
+    let rows = tables?.rows;
     emit(events, Event::Tables(rows.into_iter().filter_map(|mut row| row.pop()).collect()));
-    if let Ok((_, rows, _)) = estimates { emit(events, Event::TableStats(rows)); }
-    let (_, rows, _) = columns?;
+    if let Ok(output) = estimates { emit(events, Event::TableStats(output.rows)); }
+    let rows = columns?.rows;
     emit(events, Event::Schema(rows));
 
     let mut keys = ForeignKeys::new();
-    if let Ok((_, rows, _)) = foreign_keys {
-        for row in rows {
+    if let Ok(output) = foreign_keys {
+        for row in output.rows {
             if let [relid, attnum, schema, table, column] = row.as_slice() {
                 if let (Ok(relid), Ok(attnum)) = (relid.parse::<u32>(), attnum.parse::<i16>()) {
                     keys.insert((relid, attnum), vec![schema.clone(), table.clone(), column.clone()]);
@@ -429,38 +468,25 @@ pub extern "C" fn pg_set_notify(callback: Option<extern "C" fn()>) {
 }
 
 #[no_mangle]
-pub extern "C" fn pg_connect(value: *const c_char) {
-    let Some(value) = (unsafe { read_string(value) }) else { return; };
-    let _ = backend().tx.send(Request::Connect(value));
+pub extern "C" fn pg_connect(value: *const c_char, read_only: bool) {
+    let Some(url) = (unsafe { read_string(value) }) else { return; };
+    let _ = backend().tx.send(Request::Connect(Connection { url, read_only }));
 }
 
 #[no_mangle]
-pub extern "C" fn pg_query(value: *const c_char) {
-    let Some(value) = (unsafe { read_string(value) }) else { return; };
-    let _ = backend().tx.send(Request::Query { sql: value, preview: false });
+pub extern "C" fn pg_query(id: u64, value: *const c_char, limit: usize, guarded: bool) {
+    let Some(sql) = (unsafe { read_string(value) }) else { return; };
+    let _ = backend().tx.send(Request::Query { id, sql, limit, guarded });
 }
 
+/// Asks the server to cancel the statement being run, if any.
 #[no_mangle]
-pub extern "C" fn pg_select_table(value: *const c_char) { select_table(value, std::ptr::null(), std::ptr::null(), true); }
-
-/// Same as `pg_select_table`, narrowed by a WHERE condition built by the UI
-/// so filters search the whole table, not only the rows already loaded.
-#[no_mangle]
-pub extern "C" fn pg_select_table_where(value: *const c_char, condition: *const c_char) { select_table(value, condition, std::ptr::null(), true); }
-
-#[no_mangle]
-pub extern "C" fn pg_select_table_sorted(value: *const c_char, condition: *const c_char, column: *const c_char, ascending: bool) {
-    select_table(value, condition, column, ascending);
-}
-
-fn select_table(value: *const c_char, condition: *const c_char, column: *const c_char, ascending: bool) {
-    let Some(table) = (unsafe { read_string(value) }) else { return; };
-    let (schema, name) = table.split_once('.').unwrap_or(("public", &table));
-    let quote = |part: &str| format!("\"{}\"", part.replace('"', "\"\""));
-    let filter = unsafe { read_string(condition) }.filter(|c| !c.is_empty()).map(|c| format!(" WHERE {c}")).unwrap_or_default();
-    let order = unsafe { read_string(column) }.map(|column| format!(" ORDER BY {} {}", quote(&column), if ascending { "ASC" } else { "DESC" })).unwrap_or_default();
-    let sql = format!("SELECT * FROM {}.{}{filter}{order} LIMIT {MAX_ROWS}", quote(schema), quote(name));
-    let _ = backend().tx.send(Request::Query { sql, preview: true });
+pub extern "C" fn pg_cancel() {
+    let Some((token, connector)) = CANCEL.lock().ok().and_then(|cancel| cancel.clone()) else { return; };
+    thread::spawn(move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return; };
+        if let Err(error) = runtime.block_on(token.cancel_query(connector)) { eprintln!("Cancel: {error}"); }
+    });
 }
 
 #[no_mangle]
@@ -479,12 +505,11 @@ pub extern "C" fn pg_poll() -> *mut c_char {
             format!("{{\"kind\":\"schema\",\"items\":[{}]}}", items)
         }
         Event::Error(text) => format!("{{\"kind\":\"error\",\"text\":{}}}", json_quote(&text)),
-        Event::QueryError(text) => format!("{{\"kind\":\"query_error\",\"text\":{}}}", json_quote(&text)),
-        Event::Results { preview, headers, types, foreign_keys, rows, note } => {
+        Event::QueryError { id, text } => format!("{{\"kind\":\"query_error\",\"id\":{id},\"text\":{}}}", json_quote(&text)),
+        Event::Results { id, total, headers, types, foreign_keys, rows, note } => {
             let json_rows = rows.iter().map(|row| json_strings(row)).collect::<Vec<_>>().join(",");
             let json_keys = foreign_keys.iter().map(|key| json_strings(key)).collect::<Vec<_>>().join(",");
-            let kind = if preview { "table_preview" } else { "results" };
-            format!("{{\"kind\":\"{kind}\",\"headers\":{},\"types\":{},\"foreign_keys\":[{}],\"rows\":[{}],\"note\":{}}}", json_strings(&headers), json_strings(&types), json_keys, json_rows, json_quote(&note))
+            format!("{{\"kind\":\"results\",\"id\":{id},\"total\":{total},\"headers\":{},\"types\":{},\"foreign_keys\":[{}],\"rows\":[{}],\"note\":{}}}", json_strings(&headers), json_strings(&types), json_keys, json_rows, json_quote(&note))
         }
     };
     CString::new(message).map(CString::into_raw).unwrap_or(std::ptr::null_mut())

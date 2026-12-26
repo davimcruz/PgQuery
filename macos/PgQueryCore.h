@@ -1,10 +1,8 @@
 #include <stdbool.h>
 
-void pg_connect(const char *value);
-void pg_query(const char *value);
-void pg_select_table(const char *value);
-void pg_select_table_where(const char *value, const char *condition);
-void pg_select_table_sorted(const char *value, const char *condition, const char *column, bool ascending);
+void pg_connect(const char *value, bool read_only);
+void pg_query(unsigned long long identifier, const char *value, unsigned long limit, bool guarded);
+void pg_cancel(void);
 char * _Nullable pg_poll(void);
 void pg_string_free(char * _Nullable value);
 

@@ -166,24 +166,96 @@ struct ResultSnapshot {
     var selectedRow: Int?
 }
 
+/// Everything the results area shows, so each tab keeps its own.
+struct ResultState {
+    var headers: [String] = []
+    var types: [String] = []
+    var foreignKeys: [[String]] = []
+    var rows: [[String]] = []
+    var note = ""
+    var noteDetail: String?
+    var hasExecutedQuery = false
+    /// Table opened from the sidebar, and which part of it is shown.
+    var previewTable: String?
+    var structure: Paging.StructureKind?
+    var sortColumn: Int?
+    var sortAscending = true
+    var filters: [ResultFilter] = []
+    var navigation: [ResultSnapshot] = []
+    var limit = Paging.pageSize
+    var hasMore = false
+    var sql = ""
+    var offset = 0
+}
+
+@MainActor
+final class EditorTab {
+    let id: Int
+    let editor: SQLTextView
+    let scroll: NSScrollView
+    var state = ResultState()
+    /// Request whose answer this tab is waiting for.
+    var pending: UInt64?
+
+    init(id: Int, editor: SQLTextView, scroll: NSScrollView) {
+        self.id = id
+        self.editor = editor
+        self.scroll = scroll
+    }
+}
+
+struct PendingRequest {
+    enum Kind { case editor, table, foreignKey, more }
+    var tab: Int
+    var kind: Kind
+    var limit: Int
+    var started = Date()
+}
+
 @MainActor
 @main
 final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
     private var window: NSWindow!
     private let connectionField = NSTextField()
     private let filterField = NSTextField()
-    private let queryView = SQLTextView()
+    private var tabs: [EditorTab] = []
+    private var activeTabIndex = 0
+    private var activeTab: EditorTab { tabs[activeTabIndex] }
+    private var queryView: SQLTextView { activeTab.editor }
+    private var closedTabs: [String] = []
+    private let tabBar = TabBar()
+    private let editorHost = NSView()
+    private var completionEngine = SQLCompletionEngine(catalog: .empty)
+    private var requests: [UInt64: PendingRequest] = [:]
+    private var lastRequestID: UInt64 = 0
+    private let store = LocalStore.standard
+    private var connections = ConnectionList()
+    private var activeConnection: SavedConnection?
+    /// Typed in the first-run bar; saved once it connects.
+    private var unsavedConnection: SavedConnection?
+    private var connectionState: String?
+    private let connectionPill = ConnectionPill(title: "", target: nil, action: nil)
+    private let connectionEditor = ConnectionEditor()
+    private var history: [HistoryEntry] = []
+    private let historyPanel = HistoryPanel()
+    private let historyButton = PointerButton(title: "Histórico", target: nil, action: nil)
+    private let stopButton = PointerButton(title: "Parar", target: nil, action: nil)
+    private let loadMoreButton = PointerButton(title: "Carregar mais", target: nil, action: nil)
+    private let resultsTitle = NSTextField(labelWithString: "Resultados")
+    private let viewPicker = PointerSegmentedControl(labels: ["Dados", "Colunas", "Índices", "Constraints"], trackingMode: .selectOne, target: nil, action: nil)
+    private var structureKind: Paging.StructureKind?
+    private var rowLimit = Paging.pageSize
+    private var hasMoreRows = false
+    private var isRestoring = false
     private let tableListView = PointerTableView()
     private let resultsTableView = ResultsGridView()
     private let filterBar = ResultFilterBar()
     private let detailStack = NSStackView()
     private var detailPanel: NSView!
     private var detailScrollView: NSScrollView!
-    private var sqlScrollView: NSScrollView!
     private let toast = ToastView()
     private let spinner = NSProgressIndicator()
     private let emptyState = NSTextField(labelWithString: "")
-    private var runStartedAt: Date?
     private var sqlRunButton: NSButton!
     private var sqlRunStatementButton: NSButton!
     private var copyResultsButton: NSButton!
@@ -195,7 +267,6 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
     private var sqlMinimumHeightConstraint: NSLayoutConstraint!
     private var sqlResultsEqualHeightConstraint: NSLayoutConstraint!
     private var sqlEditorVisible = true
-    private let connectionSummaryField = NSTextField(labelWithString: "Conectado")
     private let resultNote = NSTextField(labelWithString: "")
     private let metricsField = NSTextField(labelWithString: "Este app · CPU — · Memória —")
     private let tlsWarningField = NSTextField(labelWithString: "")
@@ -221,25 +292,11 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
     private let valueFormatter = ValueFormatter()
     /// Results to return to with "Voltar" after following foreign keys.
     private var navigationStack: [ResultSnapshot] = []
-    private var openDetailsOnNextResult = false
     private let detailBackButton = PointerButton(title: "Voltar", target: nil, action: nil)
     private var resultSortColumn: Int?
     private var resultSortAscending = true
     private var connectionURL = ""
     private var hasConnectedOnce = false
-    private var settingsWindow: NSWindow?
-    private let secureURLField = NSSecureTextField()
-    private let visibleURLField = NSTextField()
-    private let revealURLButton = PointerButton(checkboxWithTitle: "Mostrar URL", target: nil, action: nil)
-    private let connectionModePicker = PointerSegmentedControl(labels: ["URL", "Parâmetros"], trackingMode: .selectOne, target: nil, action: nil)
-    private let hostField = NSTextField()
-    private let portField = NSTextField()
-    private let databaseField = NSTextField()
-    private let usernameField = NSTextField()
-    private let passwordField = NSSecureTextField()
-    private let sslModeField = PointerPopupButton()
-    private let connectionParameterStack = NSStackView()
-    private var connectionURLStack: NSStackView!
     private let appShell = NSStackView()
     private var rootFullWidthConstraint: NSLayoutConstraint!
     private var rootDrawerWidthConstraint: NSLayoutConstraint!
@@ -256,19 +313,15 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        connections = store.loadConnections()
+        history = store.read([HistoryEntry].self, from: "history.json") ?? []
         buildWindow()
         installBackendNotification()
         configureUpdater()
-        if let savedSQL = UserDefaults.standard.string(forKey: "pgquery.last-sql") {
-            queryView.string = savedSQL
-            queryView.setSelectedRange(NSRange(location: (savedSQL as NSString).length, length: 0))
-        }
-        if let savedURL = loadSavedConnectionURL() {
-            connectionURL = savedURL
-            connectionField.stringValue = savedURL
+        if let saved = connections.active {
+            connectionField.stringValue = saved.url
             hasConnectedOnce = true
-            setConnected(false)
-            connect()
+            connect(saved)
         }
         // The Rust worker wakes the UI when an event is ready, so there is no
         // fast polling timer (it kept the CPU waking ~30×/s while idle). This
@@ -295,31 +348,6 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         DispatchQueue.main.async { [weak self] in self?.drainBackend() }
     }
 
-    private var connectionFileURL: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("PgQuery", isDirectory: true)
-            .appendingPathComponent("connection.txt", isDirectory: false)
-    }
-
-    private func loadSavedConnectionURL() -> String? {
-        guard let data = try? Data(contentsOf: connectionFileURL),
-              let value = String(data: data, encoding: .utf8),
-              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        return value
-    }
-
-    private func saveConnectionURLToDisk(_ value: String) {
-        let directory = connectionFileURL.deletingLastPathComponent()
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-            try Data(value.utf8).write(to: connectionFileURL, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: connectionFileURL.path)
-        } catch {
-            NSLog("PgQuery: não foi possível salvar a conexão local: %@", error.localizedDescription)
-        }
-    }
-
     private func buildWindow() {
         let content = NSView()
         window = NSWindow(
@@ -340,7 +368,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
 
         connectionField.placeholderString = "postgresql://usuario:senha@host:5432/banco?sslmode=require"
         connectionField.lineBreakMode = .byTruncatingMiddle
-        let connectButton = PointerButton(title: "Conectar", target: self, action: #selector(connect))
+        let connectButton = PointerButton(title: "Conectar", target: self, action: #selector(connectTypedURL))
         connectButton.bezelStyle = .rounded
         connectButton.keyEquivalent = "\r"
         connectButton.showShortcut("↩")
@@ -355,15 +383,16 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         connectionBar.spacing = 10
         connectionBar.translatesAutoresizingMaskIntoConstraints = false
 
-        connectionSummaryField.font = .systemFont(ofSize: 13, weight: .medium)
-        connectionSummaryField.textColor = .systemGreen
+        connectionPill.isBordered = false
+        connectionPill.target = self
+        connectionPill.action = #selector(showConnectionMenu(_:))
         let settingsButton = PointerButton(title: "Configurações", target: self, action: #selector(openSettingsFromMenu(_:)))
         settingsButton.bezelStyle = .rounded
         settingsButton.showShortcut("⌘", ",")
         applyRoundedCorners(settingsButton)
         let connectedSpacer = NSView()  // pushes the button to the right edge
         connectedSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
-        connectedBar.addArrangedSubview(connectionSummaryField)
+        connectedBar.addArrangedSubview(connectionPill)
         connectedBar.addArrangedSubview(connectedSpacer)
         connectedBar.addArrangedSubview(settingsButton)
         connectedBar.distribution = .fill
@@ -372,6 +401,8 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         connectedBar.spacing = 10
         connectedBar.translatesAutoresizingMaskIntoConstraints = false
         connectedBar.isHidden = true
+        connectionEditor.onSave = { [weak self] connection in self?.save(connection) }
+        connectionEditor.onDelete = { [weak self] connection in self?.delete(connection) }
 
         let connectionArea = NSView()
         connectionArea.translatesAutoresizingMaskIntoConstraints = false
@@ -411,24 +442,10 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         sidebar.spacing = 10
         sidebar.translatesAutoresizingMaskIntoConstraints = false
 
-        let sqlTitle = NSTextField(labelWithString: "SQL")
-        sqlTitle.font = .boldSystemFont(ofSize: 14)
-        queryView.string = "-- ⌘Enter executa a instrução sob o cursor · ⌘R executa tudo · Esc mostra sugestões\nSELECT current_database(), current_user;"
-        queryView.delegate = self
-        queryView.suggestWhileTyping = UserDefaults.standard.bool(forKey: "pgquery.suggest-while-typing")
-        if UserDefaults.standard.object(forKey: "pgquery.editor-font-size") != nil {
-            queryView.fontSize = CGFloat(UserDefaults.standard.double(forKey: "pgquery.editor-font-size"))
-        }
-        let sqlScroll = scrollView(for: queryView)
-        sqlScrollView = sqlScroll
-        applyRoundedBorder(to: sqlScroll)
-        sqlScroll.hasVerticalScroller = true
-        sqlScroll.autohidesScrollers = true
-        queryView.minSize = NSSize(width: 0, height: 0)
-        queryView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        sqlScroll.verticalRulerView = LineNumberRulerView(textView: queryView, scrollView: sqlScroll)
-        sqlScroll.hasVerticalRuler = true
-        sqlScroll.rulersVisible = true
+        editorHost.translatesAutoresizingMaskIntoConstraints = false
+        tabBar.onSelect = { [weak self] id in self?.selectTab(id: id) }
+        tabBar.onClose = { [weak self] id in self?.closeTab(id: id) }
+        tabBar.onNew = { [weak self] in self?.newTab(nil) }
         resultsTableView.headerView = NSTableHeaderView()
         resultsTableView.rowHeight = 23
         resultsTableView.usesAlternatingRowBackgroundColors = true
@@ -540,29 +557,59 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         copyButton.imagePosition = .imageTrailing
         clearButton.isHidden = true
         copyButton.isHidden = true
-        [runButton, runStatementButton, clearButton, copyButton].forEach(applyRoundedCorners)
+        stopButton.target = self
+        stopButton.action = #selector(cancelQuery(_:))
+        stopButton.bezelStyle = .rounded
+        stopButton.showShortcut("⌘", ".")
+        stopButton.toolTip = "Cancelar a consulta em execução (⌘.)"
+        stopButton.isHidden = true
+        loadMoreButton.target = self
+        loadMoreButton.action = #selector(loadMoreRows(_:))
+        loadMoreButton.bezelStyle = .rounded
+        loadMoreButton.isHidden = true
+        historyButton.target = self
+        historyButton.action = #selector(showHistory(_:))
+        historyButton.bezelStyle = .rounded
+        historyButton.showShortcut("⌘", "Y")
+        historyButton.toolTip = "Consultas executadas (⌘Y)"
+        historyPanel.onOpen = { [weak self] entry in self?.openFromHistory(entry) }
+        historyPanel.onClear = { [weak self] in self?.confirmClearHistory() }
+        [runButton, runStatementButton, clearButton, copyButton, stopButton, loadMoreButton, historyButton].forEach(applyRoundedCorners)
         resultNote.textColor = .secondaryLabelColor
         resultNote.font = .systemFont(ofSize: 11)
         resultNote.lineBreakMode = .byTruncatingTail
+        resultNote.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        resultNote.setContentHuggingPriority(.init(1), for: .horizontal)
+        resultNote.alignment = .right
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
-        let controls = NSStackView(views: [runStatementButton, runButton, spinner, resultNote, copyButton, clearButton])
+        let controlsSpacer = NSView()
+        controlsSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        let controls = NSStackView(views: [runStatementButton, runButton, spinner, stopButton, controlsSpacer, copyButton, clearButton])
         controls.orientation = .horizontal
         controls.alignment = .centerY
         controls.spacing = 10
         controls.translatesAutoresizingMaskIntoConstraints = false
-        let resultsTitle = NSTextField(labelWithString: "Resultados")
         resultsTitle.font = .boldSystemFont(ofSize: 14)
+        resultsTitle.lineBreakMode = .byTruncatingMiddle
+        resultsTitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        viewPicker.target = self
+        viewPicker.action = #selector(changeTableView(_:))
+        viewPicker.controlSize = .small
+        viewPicker.isHidden = true
+        let resultsHeading = NSStackView(views: [resultsTitle, viewPicker, resultNote, loadMoreButton])
+        resultsHeading.alignment = .centerY
+        resultsHeading.spacing = 10
 
         let toggleSQLEditorButton = PointerButton(title: "Ocultar editor SQL", target: self, action: #selector(toggleSQLEditor))
         toggleSQLEditorButton.bezelStyle = .rounded
         applyRoundedCorners(toggleSQLEditorButton)
-        let sqlHeading = NSStackView(views: [sqlTitle, toggleSQLEditorButton])
+        let sqlHeading = NSStackView(views: [tabBar, historyButton, toggleSQLEditorButton])
         sqlHeading.orientation = .horizontal
         sqlHeading.alignment = .centerY
         sqlHeading.spacing = 10
-        let main = NSStackView(views: [sqlHeading, sqlScroll, controls, resultsTitle, resultFilters, resultsArea])
+        let main = NSStackView(views: [sqlHeading, editorHost, controls, resultsHeading, resultFilters, resultsArea])
         main.orientation = .vertical
         main.alignment = .leading
         main.spacing = 10
@@ -638,7 +685,9 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
             main.widthAnchor.constraint(equalTo: lower.widthAnchor, constant: -242),
             main.heightAnchor.constraint(equalTo: lower.heightAnchor),
             sqlHeading.widthAnchor.constraint(equalTo: main.widthAnchor),
-            sqlScroll.widthAnchor.constraint(equalTo: main.widthAnchor),
+            editorHost.widthAnchor.constraint(equalTo: main.widthAnchor),
+            resultsHeading.heightAnchor.constraint(equalToConstant: 28),
+            resultsHeading.widthAnchor.constraint(equalTo: main.widthAnchor),
             resultsArea.widthAnchor.constraint(equalTo: main.widthAnchor),
             detailDocument.widthAnchor.constraint(equalTo: detailScroll.contentView.widthAnchor),
             detailStack.leadingAnchor.constraint(equalTo: detailDocument.leadingAnchor, constant: 4),
@@ -660,8 +709,8 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
             tableScroll.widthAnchor.constraint(equalTo: sidebar.widthAnchor),
             tableScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 140),
         ])
-        sqlMinimumHeightConstraint = sqlScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 170)
-        sqlResultsEqualHeightConstraint = sqlScroll.heightAnchor.constraint(equalTo: resultScroll.heightAnchor)
+        sqlMinimumHeightConstraint = editorHost.heightAnchor.constraint(greaterThanOrEqualToConstant: 170)
+        sqlResultsEqualHeightConstraint = editorHost.heightAnchor.constraint(equalTo: resultScroll.heightAnchor)
         sqlMinimumHeightConstraint.isActive = true
         sqlResultsEqualHeightConstraint.isActive = true
         detailPanelWidthConstraint = detailPanel.widthAnchor.constraint(equalToConstant: 340)
@@ -669,11 +718,12 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         rootDrawerWidthConstraint = root.widthAnchor.constraint(equalTo: appShell.widthAnchor, constant: -352)
         rootFullWidthConstraint.isActive = true
 
+        restoreTabs()
         Glass.modernize(content)
-        updateEmptyState()  // the hint before the first query
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         window.makeFirstResponder(queryView)
+        setConnected(false)
     }
 
     private func applyRoundedCorners(_ view: NSView) {
@@ -721,6 +771,29 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         appItem.submenu = appMenu
         menu.addItem(appItem)
 
+        let fileItem = NSMenuItem()
+        fileItem.title = "Arquivo"
+        let fileMenu = NSMenu(title: "Arquivo")
+        fileItem.submenu = fileMenu
+        menu.addItem(fileItem)
+        for (title, action, key, modifiers) in [
+            ("Nova aba", #selector(newTab(_:)), "t", NSEvent.ModifierFlags.command),
+            ("Reabrir aba fechada", #selector(reopenTab(_:)), "t", [.command, .shift]),
+            ("Fechar aba", #selector(closeCurrentTab(_:)), "w", .command),
+            ("Nova conexão…", #selector(newConnection(_:)), "n", .command),
+        ] as [(String, Selector, String, NSEvent.ModifierFlags)] {
+            let item = fileMenu.addItem(withTitle: title, action: action, keyEquivalent: key)
+            item.keyEquivalentModifierMask = modifiers
+            item.target = self
+        }
+        for number in 1...9 {  // ⌘1–⌘9 jump to a tab
+            let item = fileMenu.addItem(withTitle: "Aba \(number)", action: #selector(selectNumberedTab(_:)), keyEquivalent: "\(number)")
+            item.target = self
+            item.tag = number - 1
+            item.isHidden = true
+            item.allowsKeyEquivalentWhenHidden = true
+        }
+
         let editItem = NSMenuItem()
         editItem.title = "Editar"
         let editMenu = NSMenu(title: "Editar")
@@ -761,6 +834,8 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         }
         _ = add("Executar instrução atual", #selector(runCurrentStatement), "\r", target: self)
         _ = add("Executar tudo (ou seleção)", #selector(runQuery), "r", target: self)
+        _ = add("Cancelar consulta", #selector(cancelQuery(_:)), ".", target: self)
+        _ = add("Histórico…", #selector(showHistory(_:)), "y", target: self)
         let exportItem = NSMenuItem(title: "Exportar resultado", action: nil, keyEquivalent: "")
         exportItem.submenu = makeExportMenu()
         sqlMenu.addItem(exportItem)
@@ -802,241 +877,143 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         updateMenuItem?.action = #selector(SPUStandardUpdaterController.checkForUpdates(_:))
     }
 
+    private weak var toggleEditorButton: NSButton?
+
+    private func toggleSQLEditorFromCode() {
+        if let toggleEditorButton { toggleSQLEditor(toggleEditorButton) }
+    }
+
     @objc private func toggleSQLEditor(_ sender: NSButton) {
         sqlEditorVisible.toggle()
-        sqlScrollView.isHidden = !sqlEditorVisible
+        editorHost.isHidden = !sqlEditorVisible
         sqlRunButton.isHidden = !sqlEditorVisible
         sqlRunStatementButton.isHidden = !sqlEditorVisible
         sender.title = sqlEditorVisible ? "Ocultar editor SQL" : "Mostrar editor SQL"
+        toggleEditorButton = sender
         sqlMinimumHeightConstraint.isActive = sqlEditorVisible
         sqlResultsEqualHeightConstraint.isActive = sqlEditorVisible
     }
 
+    // MARK: Connections
+
     @objc private func openSettingsFromMenu(_ sender: Any?) {
-        openSettingsWindow()
+        connectionEditor.present(activeConnection, in: window)
     }
 
-    private func openSettingsWindow() {
-        guard window.attachedSheet == nil else { return }
-        if settingsWindow == nil {
-            settingsWindow = buildSettingsWindow()
-            settingsWindow?.isReleasedWhenClosed = false
-        }
-        secureURLField.stringValue = connectionURL
-        visibleURLField.stringValue = connectionURL
-        populateConnectionParameters(from: connectionURL)
-        connectionModePicker.selectedSegment = 0
-        connectionModeChanged(nil)
-        revealURLButton.state = .off
-        toggleURLVisibility(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        if let settingsWindow {
-            window.beginSheet(settingsWindow)
-            settingsWindow.makeFirstResponder(secureURLField)
-        }
+    @objc private func newConnection(_ sender: Any?) {
+        connectionEditor.present(nil, in: window)
     }
 
-    private func buildSettingsWindow() -> NSWindow {
-        let settings = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 400),
-            styleMask: [.titled],
-            backing: .buffered,
-            defer: false
-        )
-        settings.title = "Configurações de conexão"
-
-        let title = NSTextField(labelWithString: "URL do banco")
-        title.font = .boldSystemFont(ofSize: 13)
-        secureURLField.placeholderString = "postgresql://usuario:senha@host:5432/banco"
-        visibleURLField.placeholderString = secureURLField.placeholderString
-        visibleURLField.lineBreakMode = .byTruncatingMiddle
-        visibleURLField.isHidden = true
-        revealURLButton.target = self
-        revealURLButton.action = #selector(toggleURLVisibility(_:))
-
-        connectionModePicker.selectedSegment = 0
-        connectionModePicker.target = self
-        connectionModePicker.action = #selector(connectionModeChanged(_:))
-        connectionURLStack = NSStackView(views: [title, secureURLField, visibleURLField, revealURLButton])
-        connectionURLStack.orientation = .vertical
-        connectionURLStack.alignment = .leading
-        connectionURLStack.spacing = 8
-        connectionURLStack.translatesAutoresizingMaskIntoConstraints = false
-
-        hostField.placeholderString = "db.exemplo.supabase.co"
-        portField.placeholderString = "5432"
-        portField.stringValue = "5432"
-        databaseField.placeholderString = "postgres"
-        usernameField.placeholderString = "Usuário"
-        passwordField.placeholderString = "Senha"
-        sslModeField.addItems(withTitles: ["require", "prefer", "verify-ca", "verify-full", "disable"])
-        for (label, field) in [("Host", hostField), ("Porta", portField), ("Banco", databaseField), ("Usuário", usernameField), ("Senha", passwordField)] {
-            let fieldLabel = NSTextField(labelWithString: label)
-            fieldLabel.widthAnchor.constraint(equalToConstant: 82).isActive = true
-            let row = NSStackView(views: [fieldLabel, field])
-            row.orientation = .horizontal
-            row.alignment = .centerY
-            row.spacing = 10
-            row.translatesAutoresizingMaskIntoConstraints = false
-            connectionParameterStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: connectionParameterStack.widthAnchor).isActive = true
-        }
-        let sslLabel = NSTextField(labelWithString: "SSL")
-        sslLabel.widthAnchor.constraint(equalToConstant: 82).isActive = true
-        let sslRow = NSStackView(views: [sslLabel, sslModeField])
-        sslRow.orientation = .horizontal
-        sslRow.alignment = .centerY
-        sslRow.spacing = 10
-        connectionParameterStack.addArrangedSubview(sslRow)
-        connectionParameterStack.orientation = .vertical
-        connectionParameterStack.alignment = .leading
-        connectionParameterStack.spacing = 8
-        connectionParameterStack.translatesAutoresizingMaskIntoConstraints = false
-        connectionParameterStack.isHidden = true
-
-        let cancelButton = PointerButton(title: "Cancelar", target: self, action: #selector(closeSettings(_:)))
-        cancelButton.bezelStyle = .rounded
-        cancelButton.keyEquivalent = "\u{1b}"
-        let saveButton = PointerButton(title: "Salvar e reconectar", target: self, action: #selector(saveConnectionSettings(_:)))
-        saveButton.bezelStyle = .rounded
-        saveButton.keyEquivalent = "\r"
-        saveButton.showShortcut("↩")
-        let buttons = NSStackView(views: [cancelButton, saveButton])
-        [secureURLField as NSView, visibleURLField, hostField, portField, databaseField, usernameField, passwordField, sslModeField, cancelButton, saveButton].forEach(applyRoundedCorners)
-        buttons.orientation = .horizontal
-        buttons.alignment = .centerY
-        buttons.spacing = 8
-        buttons.translatesAutoresizingMaskIntoConstraints = false
-
-        let root = NSStackView(views: [connectionModePicker, connectionURLStack, connectionParameterStack, buttons])
-        root.orientation = .vertical
-        root.alignment = .leading
-        root.spacing = 10
-        root.translatesAutoresizingMaskIntoConstraints = false
-        settings.contentView?.addSubview(root)
-        NSLayoutConstraint.activate([
-            root.leadingAnchor.constraint(equalTo: settings.contentView!.leadingAnchor, constant: 20),
-            root.trailingAnchor.constraint(equalTo: settings.contentView!.trailingAnchor, constant: -20),
-            root.topAnchor.constraint(equalTo: settings.contentView!.topAnchor, constant: 18),
-            root.bottomAnchor.constraint(equalTo: settings.contentView!.bottomAnchor, constant: -18),
-            connectionModePicker.widthAnchor.constraint(equalTo: root.widthAnchor),
-            connectionURLStack.widthAnchor.constraint(equalTo: root.widthAnchor),
-            connectionParameterStack.widthAnchor.constraint(equalTo: root.widthAnchor),
-            secureURLField.widthAnchor.constraint(equalTo: root.widthAnchor),
-            visibleURLField.widthAnchor.constraint(equalTo: root.widthAnchor),
-            buttons.widthAnchor.constraint(equalTo: root.widthAnchor),
-            hostField.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -100),
-            portField.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -100),
-            databaseField.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -100),
-            usernameField.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -100),
-            passwordField.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -100),
-            sslModeField.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -100),
-        ])
-        return settings
+    private func save(_ connection: SavedConnection) {
+        connections.save(connection)
+        store.write(connections, to: "connections.json")
+        hasConnectedOnce = true
+        connect(connection)
     }
 
-    @objc private func connectionModeChanged(_ sender: Any?) {
-        let usingParameters = connectionModePicker.selectedSegment == 1
-        connectionURLStack.isHidden = usingParameters
-        connectionParameterStack.isHidden = !usingParameters
-    }
-
-    private func populateConnectionParameters(from value: String) {
-        guard let components = URLComponents(string: value), components.scheme?.hasPrefix("postgres") == true else { return }
-        hostField.stringValue = components.host ?? ""
-        portField.stringValue = String(components.port ?? 5432)
-        databaseField.stringValue = String(components.path.dropFirst())
-        usernameField.stringValue = components.user?.removingPercentEncoding ?? components.user ?? ""
-        passwordField.stringValue = components.password?.removingPercentEncoding ?? components.password ?? ""
-        if let mode = components.queryItems?.first(where: { $0.name == "sslmode" })?.value,
-           let index = sslModeField.itemTitles.firstIndex(of: mode) { sslModeField.selectItem(at: index) }
-    }
-
-    private func connectionURLFromParameters() -> String? {
-        let host = hostField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let database = databaseField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let username = usernameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty, !database.isEmpty, !username.isEmpty,
-              let port = Int(portField.stringValue), (1...65535).contains(port) else { return nil }
-        var components = URLComponents()
-        components.scheme = "postgresql"
-        components.host = host
-        components.port = port
-        components.user = username
-        components.password = passwordField.stringValue
-        components.path = "/" + database
-        components.queryItems = [URLQueryItem(name: "sslmode", value: sslModeField.titleOfSelectedItem ?? "require")]
-        return components.string
-    }
-
-    @objc private func toggleURLVisibility(_ sender: Any?) {
-        if revealURLButton.state == .on {
-            visibleURLField.stringValue = secureURLField.stringValue
-            secureURLField.isHidden = true
-            visibleURLField.isHidden = false
-            settingsWindow?.makeFirstResponder(visibleURLField)
-        } else {
-            secureURLField.stringValue = visibleURLField.stringValue
-            visibleURLField.isHidden = true
-            secureURLField.isHidden = false
-            settingsWindow?.makeFirstResponder(secureURLField)
-        }
-    }
-
-    @objc private func closeSettings(_ sender: Any?) {
-        if let settingsWindow { window.endSheet(settingsWindow) }
-    }
-
-    @objc private func saveConnectionSettings(_ sender: Any?) {
-        let value: String
-        if connectionModePicker.selectedSegment == 1 {
-            guard let parameterURL = connectionURLFromParameters() else {
-                resultNote.stringValue = "Preencha host, porta, banco e usuário"
-                return
-            }
-            value = parameterURL
-        } else {
-            value = revealURLButton.state == .on ? visibleURLField.stringValue : secureURLField.stringValue
-        }
-        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        connectionURL = value
-        connectionField.stringValue = value
-        if let settingsWindow { window.endSheet(settingsWindow) }
-        connect()
-    }
-
-    @objc private func connect() {
-        guard !connectionField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        connectionURL = connectionField.stringValue
+    private func delete(_ connection: SavedConnection) {
+        connections.remove(id: connection.id)
+        store.write(connections, to: "connections.json")
+        guard connection.id == activeConnection?.id else { return }
+        if let next = connections.active { connect(next); return }
+        forgetDatabase()
+        activeConnection = nil
+        connectionURL = ""
+        connectionField.stringValue = ""
+        hasConnectedOnce = false
+        "".withCString { pg_connect($0, false) }  // drops the session
         setConnected(false)
-        connectionField.stringValue.withCString { pg_connect($0) }
     }
 
-    /// "● banco · host", so it is always clear what the app is connected to.
-    private func connectionDescription() -> String {
-        guard let parts = URLComponents(string: connectionURL), let host = parts.host else { return "● Conectado" }
-        let database = String(parts.path.dropFirst())
-        return "● " + (database.isEmpty ? host : "\(database) · \(host)")
+    /// The first-run bar's "Conectar".
+    @objc private func connectTypedURL() {
+        let url = connectionField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty else { return }
+        let connection = SavedConnection(name: SavedConnection.defaultName(for: url), url: url)
+        unsavedConnection = connection
+        connect(connection)
+    }
+
+    private func connect(_ connection: SavedConnection) {
+        if connection.id != activeConnection?.id || connection.url != activeConnection?.url {
+            forgetDatabase()
+        } else {
+            abandonRequests()
+        }
+        activeConnection = connection
+        connectionURL = connection.url
+        if connections.items.contains(where: { $0.id == connection.id }), connections.activeID != connection.id {
+            connections.activeID = connection.id
+            store.write(connections, to: "connections.json")
+        }
+        connectionState = "conectando…"
+        setConnected(false)
+        connection.url.withCString { pg_connect($0, connection.readOnly) }
+    }
+
+    /// Stops what is running and ignores the answers still on the way.
+    private func abandonRequests() {
+        if !requests.isEmpty { pg_cancel() }
+        requests.removeAll()
+        for tab in tabs { tab.pending = nil }
+        refreshRunning()
+    }
+
+    /// Results, tables and suggestions belong to one database.
+    private func forgetDatabase() {
+        abandonRequests()
+        for tab in tabs { tab.state = ResultState() }
+        restore(ResultState())
+        tables = []
+        tableEstimates = [:]
+        cachedFilteredTables = nil
+        tableListView.reloadData()
+        completionEngine = SQLCompletionEngine(catalog: .empty)
+        for tab in tabs { tab.editor.engine = completionEngine }
+        tlsWarningField.isHidden = true
+        refreshTabs()
     }
 
     private func setConnected(_ connected: Bool) {
-        if connected {
-            hasConnectedOnce = true
-            connectionSummaryField.isHidden = false
-            connectionSummaryField.stringValue = connectionDescription()
-            connectionSummaryField.textColor = .systemGreen
-            connectionBar.isHidden = true
-            connectedBar.isHidden = false
-        } else if hasConnectedOnce {
-            connectionSummaryField.isHidden = false
-            connectionSummaryField.stringValue = "Desconectado · URL oculta"
-            connectionSummaryField.textColor = .secondaryLabelColor
-            connectionBar.isHidden = true
-            connectedBar.isHidden = false
-        } else {
-            connectionBar.isHidden = false
-            connectedBar.isHidden = true
+        if connected { hasConnectedOnce = true; connectionState = nil }
+        connectionBar.isHidden = hasConnectedOnce
+        connectedBar.isHidden = !hasConnectedOnce
+        let connection = activeConnection
+        connectionPill.show(name: connection?.name ?? "Sem conexão", location: connection?.location ?? "", color: connected ? connection?.color ?? .green : (connectionState == nil ? connection?.color ?? .gray : .gray),
+                            readOnly: connection?.readOnly ?? false, state: connected ? nil : connectionState)
+    }
+
+    @objc private func showConnectionMenu(_ sender: NSButton) {
+        let menu = NSMenu()
+        for connection in connections.items {
+            let item = menu.addItem(withTitle: connection.name, action: #selector(switchConnection(_:)), keyEquivalent: "")
+            let title = NSMutableAttributedString(string: connection.name, attributes: [.font: NSFont.menuFont(ofSize: 0)])
+            let detail = (connection.readOnly ? "🔒 " : "") + connection.location
+            if detail != connection.name {
+                title.append(NSAttributedString(string: "   " + detail, attributes: [.font: NSFont.menuFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
+            }
+            item.attributedTitle = title
+            item.image = connection.color.dot
+            item.state = connection.id == activeConnection?.id ? .on : .off
+            item.representedObject = connection.id
+            item.target = self
         }
+        if !connections.items.isEmpty { menu.addItem(.separator()) }
+        for (title, action) in [("Nova conexão…", #selector(newConnection(_:))), ("Editar conexão atual…", #selector(openSettingsFromMenu(_:))),
+                                ("Reconectar", #selector(reconnect(_:)))] {
+            menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.isFlipped ? sender.bounds.maxY + 4 : -4), in: sender)
+    }
+
+    @objc private func switchConnection(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, id != activeConnection?.id,
+              let connection = connections.items.first(where: { $0.id == id }) else { return }
+        connect(connection)
+    }
+
+    @objc private func reconnect(_ sender: Any?) {
+        if let activeConnection { connect(activeConnection) }
     }
 
     func controlTextDidChange(_ notification: Notification) {
@@ -1081,11 +1058,12 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         let visible = filteredTables
         let index = tableListView.selectedRow
         guard index >= 0, index < visible.count else { return }
-        resetResults()
-        filterBar.removeAll()  // another table: its filters don't apply
-        previewTable = visible[index]
-        setRunning(true)
-        visible[index].withCString { pg_select_table($0) }
+        var state = ResultState()
+        state.previewTable = visible[index]
+        state.note = "Carregando…"
+        restore(state)
+        refreshTablePreview(debounced: false)
+        refreshTabs()
     }
 
     /// ⌘R / button: runs the selection, or the whole editor.
@@ -1103,51 +1081,278 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         execute(range)
     }
 
-    /// Spinner while a request is in flight; also times it for the result note.
-    private func setRunning(_ on: Bool) {
-        runStartedAt = on ? Date() : nil
-        if on { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
+    private func execute(_ range: NSRange) {
+        let source = queryView.string as NSString
+        guard range.length > 0, NSMaxRange(range) <= source.length else { return }
+        let sql = source.substring(with: range)
+        guard !sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard activeConnection != nil else { toast.show("Conecte-se a um banco primeiro", symbol: "exclamationmark.circle.fill", tint: .systemOrange); return }
+        // One editor query at a time: they share a single database session.
+        if let busy = requests.values.first(where: { $0.kind == .editor }) {
+            let other = tabs.firstIndex { $0.id == busy.tab }.map { $0 == activeTabIndex ? "" : " em \(title(of: tabs[$0]))" } ?? ""
+            toast.show("Já há uma consulta rodando\(other) · ⌘. cancela", symbol: "hourglass", tint: .systemOrange)
+            return
+        }
+        queryView.hideCompletions()
+        var state = ResultState()
+        state.sql = sql
+        state.offset = range.location
+        state.filters = filterBar.filters  // kept when the columns match
+        state.note = "Executando…"
+        restore(state)
+        send(sql, .editor)
+    }
+
+    private func send(_ sql: String, _ kind: PendingRequest.Kind, limit: Int = Paging.pageSize, guarded: Bool = false) {
+        lastRequestID += 1
+        requests[lastRequestID] = PendingRequest(tab: activeTab.id, kind: kind, limit: limit)
+        activeTab.pending = lastRequestID
+        refreshRunning()
+        sql.withCString { pg_query(lastRequestID, $0, UInt(limit), guarded) }
+    }
+
+    /// The server is running the oldest request; the others are queued.
+    private var runningRequest: UInt64? { requests.keys.min() }
+
+    private func refreshRunning() {
+        guard !tabs.isEmpty else { return }
+        let waiting = activeTab.pending != nil
+        if waiting { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
+        stopButton.isHidden = !waiting || activeTab.pending != runningRequest
+        loadMoreButton.isEnabled = !waiting
+        viewPicker.isEnabled = !waiting
+        refreshTabs()
         updateEmptyState()
     }
 
-    /// Stops the spinner and returns how long the request took ("12 ms", "1,3 s").
-    @discardableResult
-    private func finishRunning() -> String? {
-        guard let start = runStartedAt else { return nil }
-        setRunning(false)
-        let seconds = Date().timeIntervalSince(start)
-        return seconds < 1 ? "\(Int(seconds * 1000)) ms" : seconds.formatted(.number.precision(.fractionLength(1))) + " s"
+    @objc private func cancelQuery(_ sender: Any?) {
+        guard let pending = activeTab.pending else { NSSound.beep(); return }
+        guard pending == runningRequest else {
+            toast.show("Na fila, atrás da consulta de outra aba", symbol: "hourglass", tint: .systemOrange)
+            return
+        }
+        pg_cancel()
+        resultNote.stringValue = "Cancelando…"
     }
 
     private func updateEmptyState() {
         let text: String
-        if runStartedAt != nil { text = "" }
+        if !tabs.isEmpty, activeTab.pending != nil { text = "" }
         else if !resultRows.isEmpty { text = filteredResultIndexes.isEmpty ? "Nenhuma linha corresponde aos filtros" : "" }
-        else if !resultHeaders.isEmpty { text = "Nenhuma linha retornada" }
+        else if !resultHeaders.isEmpty {
+            switch structureKind {
+            case .indexes: text = "Esta tabela não tem índices"
+            case .constraints: text = "Esta tabela não tem constraints"
+            default: text = "Nenhuma linha retornada"
+            }
+        }
         else if hasExecutedQuery { text = "Comando executado com sucesso" }
         else { text = "Execute uma consulta (⌘↩) ou escolha uma tabela à esquerda" }
         emptyState.stringValue = text
         emptyState.isHidden = text.isEmpty || resultScrollView.documentView === planView
     }
 
-    private func execute(_ range: NSRange) {
-        let source = queryView.string as NSString
-        guard range.length > 0, NSMaxRange(range) <= source.length else { return }
-        let sql = source.substring(with: range)
-        guard !sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    // MARK: Table structure and paging
+
+    @objc private func changeTableView(_ sender: NSSegmentedControl) {
+        guard let table = previewTable else { return }
+        var state = ResultState()
+        state.previewTable = table
+        state.structure = Paging.StructureKind(rawValue: sender.selectedSegment - 1)
+        state.note = "Carregando…"
+        restore(state)
+        if let structure = state.structure {
+            send(Paging.structureSQL(table, kind: structure), .table)
+        } else {
+            refreshTablePreview(debounced: false)
+        }
+    }
+
+    @objc private func loadMoreRows(_ sender: Any?) {
+        guard hasMoreRows, activeTab.pending == nil else { return }
+        rowLimit = min(rowLimit + Paging.pageSize, Paging.maxRows)
+        resultNote.stringValue = "Carregando mais linhas…"
+        if hasExecutedQuery {
+            send(lastExecutedSQL, .more, limit: rowLimit, guarded: true)
+        } else {
+            refreshTablePreview(debounced: false)
+        }
+    }
+
+    // MARK: Tabs
+
+    private func makeEditor(_ sql: String) -> (SQLTextView, NSScrollView) {
+        let editor = SQLTextView()
+        editor.string = sql
+        editor.setSelectedRange(NSRange(location: (sql as NSString).length, length: 0))
+        editor.delegate = self
+        editor.suggestWhileTyping = UserDefaults.standard.bool(forKey: "pgquery.suggest-while-typing")
+        if UserDefaults.standard.object(forKey: "pgquery.editor-font-size") != nil {
+            editor.fontSize = CGFloat(UserDefaults.standard.double(forKey: "pgquery.editor-font-size"))
+        }
+        editor.engine = completionEngine
+        editor.minSize = NSSize(width: 0, height: 0)
+        editor.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        let scroll = scrollView(for: editor)
+        applyRoundedBorder(to: scroll)
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.verticalRulerView = LineNumberRulerView(textView: editor, scrollView: scroll)
+        scroll.hasVerticalRuler = true
+        scroll.rulersVisible = true
+        return (editor, scroll)
+    }
+
+    private var lastTabID = 0
+
+    private func addTab(_ sql: String) -> EditorTab {
+        lastTabID += 1
+        let (editor, scroll) = makeEditor(sql)
+        let tab = EditorTab(id: lastTabID, editor: editor, scroll: scroll)
+        tabs.append(tab)
+        return tab
+    }
+
+    private func restoreTabs() {
+        let defaults = UserDefaults.standard
+        // Versions up to 1.0.15 had a single editor under "last-sql".
+        let saved = defaults.stringArray(forKey: "pgquery.tabs")
+            ?? [defaults.string(forKey: "pgquery.last-sql")
+                ?? "-- ⌘Enter executa a instrução sob o cursor · ⌘R executa tudo · Esc mostra sugestões\nSELECT current_database(), current_user;"]
+        for sql in saved.isEmpty ? [""] : saved { _ = addTab(sql) }
+        activeTabIndex = max(0, min(defaults.integer(forKey: "pgquery.active-tab"), tabs.count - 1))
+        showActiveEditor()
+        restore(activeTab.state)
+        refreshTabs()
+    }
+
+    private func saveTabs() {
+        UserDefaults.standard.set(tabs.map(\.editor.string), forKey: "pgquery.tabs")
+        UserDefaults.standard.set(activeTabIndex, forKey: "pgquery.active-tab")
+    }
+
+    /// "Consulta 2", or the table's name while the editor is still empty.
+    private func title(of tab: EditorTab) -> String {
+        let table = tab === activeTab ? previewTable : tab.state.previewTable
+        if tab.editor.string.isEmpty, let table { return displayName(for: table) }
+        return "Consulta \(tab.id)"
+    }
+
+    private func refreshTabs() {
+        guard !tabs.isEmpty else { return }
+        tabBar.show(tabs.map { TabBar.Item(id: $0.id, title: title(of: $0), running: $0.pending != nil) }, active: activeTab.id)
+    }
+
+    private func showActiveEditor() {
+        for view in editorHost.subviews { view.removeFromSuperview() }
+        let scroll = activeTab.scroll
+        editorHost.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: editorHost.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: editorHost.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: editorHost.topAnchor), scroll.bottomAnchor.constraint(equalTo: editorHost.bottomAnchor),
+        ])
+    }
+
+    /// Makes `index` the visible tab; the caller has stored the previous one.
+    private func activate(_ index: Int) {
+        filterQueryItem?.cancel()
+        activeTabIndex = index
+        showActiveEditor()
+        restore(activeTab.state)
+        refreshRunning()
+        window.makeFirstResponder(queryView)
+        saveTabs()
+    }
+
+    private func selectTab(id: Int) {
+        guard let index = tabs.firstIndex(where: { $0.id == id }), index != activeTabIndex else { return }
         queryView.hideCompletions()
-        resetResults()
-        resultNote.stringValue = "Executando…"
-        resultNote.toolTip = nil
-        setRunning(true)
-        lastExecutedSQL = sql
-        lastExecutedOffset = range.location
-        sql.withCString { pg_query($0) }
+        activeTab.state = currentState()
+        activate(index)
+    }
+
+    private var canUseTabs: Bool { window.isVisible && window.attachedSheet == nil }
+
+    @objc private func newTab(_ sender: Any?) { openTab("") }
+
+    private func openTab(_ sql: String) {
+        guard canUseTabs else { return }
+        queryView.hideCompletions()
+        activeTab.state = currentState()
+        _ = addTab(sql)
+        activate(tabs.count - 1)
+    }
+
+    @objc private func reopenTab(_ sender: Any?) {
+        guard let sql = closedTabs.popLast() else { NSSound.beep(); return }
+        openTab(sql)
+    }
+
+    @objc private func closeCurrentTab(_ sender: Any?) { closeTab(id: activeTab.id) }
+
+    @objc private func selectNumberedTab(_ sender: NSMenuItem) {
+        guard canUseTabs, sender.tag < tabs.count else { return }
+        selectTab(id: tabs[sender.tag].id)
+    }
+
+    private func closeTab(id: Int) {
+        guard canUseTabs, let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let tab = tabs[index]
+        tab.editor.hideCompletions()
+        if tab.pending != nil, tab.pending == runningRequest { pg_cancel() }
+        let sql = tab.editor.string
+        if !sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if closedTabs.count >= 20 { closedTabs.removeFirst() }
+            closedTabs.append(sql)
+            toast.show("Aba fechada · ⇧⌘T reabre", symbol: "arrow.uturn.backward.circle.fill", tint: .secondaryLabelColor)
+        }
+        let wasActive = index == activeTabIndex
+        if !wasActive { activeTab.state = currentState() }
+        let keep = wasActive ? nil : activeTab.id
+        tabs.remove(at: index)
+        if tabs.isEmpty { lastTabID = 0; _ = addTab("") }
+        activate(keep.flatMap { id in tabs.firstIndex { $0.id == id } } ?? min(index, tabs.count - 1))
+    }
+
+    // MARK: History
+
+    @objc private func showHistory(_ sender: Any?) {
+        guard canUseTabs else { return }
+        historyPanel.toggle(history, from: historyButton)
+    }
+
+    private func record(_ sql: String, failed: Bool) {
+        history.record(HistoryEntry(sql: sql, date: Date(), connection: activeConnection?.name ?? "", failed: failed))
+        store.write(history, to: "history.json")
+    }
+
+    private func openFromHistory(_ entry: HistoryEntry) {
+        if !sqlEditorVisible { toggleSQLEditorFromCode() }
+        if queryView.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            queryView.insertText(entry.sql, replacementRange: NSRange(location: 0, length: (queryView.string as NSString).length))
+        } else {
+            openTab(entry.sql)
+        }
+        window.makeFirstResponder(queryView)
+    }
+
+    private func confirmClearHistory() {
+        let alert = NSAlert()
+        alert.messageText = "Limpar o histórico de consultas?"
+        alert.informativeText = "As consultas salvas neste Mac serão apagadas. Isso não pode ser desfeito."
+        alert.addButton(withTitle: "Limpar").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancelar")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            self.history = []
+            self.store.write(self.history, to: "history.json")
+        }
     }
 
     @objc private func toggleSuggestWhileTyping(_ sender: NSMenuItem) {
-        queryView.suggestWhileTyping.toggle()
-        sender.state = queryView.suggestWhileTyping ? .on : .off
+        let enabled = !queryView.suggestWhileTyping
+        for tab in tabs { tab.editor.suggestWhileTyping = enabled }
+        sender.state = enabled ? .on : .off
         UserDefaults.standard.set(queryView.suggestWhileTyping, forKey: "pgquery.suggest-while-typing")
     }
 
@@ -1160,6 +1365,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         case -1: queryView.fontSize -= 1
         default: queryView.fontSize = 13
         }
+        for tab in tabs where tab !== activeTab { tab.editor.fontSize = queryView.fontSize }
         UserDefaults.standard.set(Double(queryView.fontSize), forKey: "pgquery.editor-font-size")
     }
 
@@ -1175,34 +1381,73 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         queryView.markError(at: lastExecutedOffset + offset)
     }
 
-    /// "Limpar" button / ⌘K: also drops the filters.
+    /// "Limpar" button / ⌘K: also drops the filters and stops waiting.
     @objc private func clearResults() {
-        resetResults()
-        filterBar.removeAll()
-        reloadResults()
-    }
-
-    /// Clears the grid before a new query; filters stay so a re-run keeps them.
-    private func resetResults() {
         filterQueryItem?.cancel()
-        resultHeaders = []
-        resultRows = []
-        resultTypes = []
-        resultForeignKeys = []
-        navigationStack.removeAll()
-        openDetailsOnNextResult = false
-        configureResultColumns()
-        reloadResults()
-        resultSortColumn = nil
-        closeRowDetails()
-        resultNote.stringValue = ""
-        hasExecutedQuery = false
-        updateResultActionVisibility()
+        if activeTab.pending != nil, activeTab.pending == runningRequest { pg_cancel() }
+        activeTab.pending = nil
+        restore(ResultState())
+        tableListView.deselectAll(nil)
+        refreshRunning()
     }
 
     private func updateResultActionVisibility() {
-        copyResultsButton?.isHidden = !hasExecutedQuery
-        clearResultsButton?.isHidden = !hasExecutedQuery
+        let hasResult = !resultHeaders.isEmpty
+        copyResultsButton?.isHidden = !hasResult
+        clearResultsButton?.isHidden = !hasResult && !hasExecutedQuery
+        loadMoreButton.isHidden = !hasMoreRows
+    }
+
+    // MARK: Per-tab state
+
+    private func currentState() -> ResultState {
+        ResultState(headers: resultHeaders, types: resultTypes, foreignKeys: resultForeignKeys, rows: resultRows,
+                    note: resultNote.stringValue, noteDetail: resultNote.toolTip, hasExecutedQuery: hasExecutedQuery,
+                    previewTable: previewTable, structure: structureKind, sortColumn: resultSortColumn, sortAscending: resultSortAscending,
+                    filters: filterBar.filters, navigation: navigationStack, limit: rowLimit, hasMore: hasMoreRows,
+                    sql: lastExecutedSQL, offset: lastExecutedOffset)
+    }
+
+    private func restore(_ state: ResultState) {
+        filterQueryItem?.cancel()
+        closeRowDetails()
+        let sameColumns = state.headers == resultHeaders && resultsTableView.numberOfColumns == state.headers.count && state.structure == structureKind
+        hasExecutedQuery = state.hasExecutedQuery
+        previewTable = state.previewTable
+        structureKind = state.structure
+        rowLimit = state.limit
+        hasMoreRows = state.hasMore
+        lastExecutedSQL = state.sql
+        lastExecutedOffset = state.offset
+        navigationStack = state.navigation
+        resultHeaders = state.headers
+        resultTypes = state.types
+        resultForeignKeys = state.foreignKeys
+        resultRows = state.rows
+        resultNote.stringValue = state.note
+        resultNote.toolTip = state.noteDetail
+        resultSortColumn = state.sortColumn
+        resultSortAscending = state.sortAscending
+        // While a query runs there are no columns yet: keep showing the filters.
+        let columns = state.headers.isEmpty ? state.filters.map(\.column) : state.headers
+        filterBar.restore(state.filters.filter { columns.contains($0.column) }, headers: columns)
+        isRestoring = true
+        if !sameColumns { configureResultColumns() }
+        resultsTableView.sortDescriptors = state.sortColumn.map { [NSSortDescriptor(key: "column-\($0)", ascending: state.sortAscending)] } ?? []
+        resultsTableView.deselectAll(nil)
+        isRestoring = false
+
+        let isTable = previewTable != nil && !hasExecutedQuery
+        resultsTitle.stringValue = isTable ? displayName(for: previewTable!) : "Resultados"
+        viewPicker.isHidden = !isTable
+        viewPicker.selectedSegment = structureKind.map { $0.rawValue + 1 } ?? 0
+        if isTable, let row = previewTable.flatMap({ filteredTables.firstIndex(of: $0) }) {
+            tableListView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        } else {
+            tableListView.deselectAll(nil)
+        }
+        updateResultActionVisibility()
+        reloadResults()
     }
 
     private func makeExportMenu() -> NSMenu {
@@ -1249,7 +1494,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
     @objc private func exportCSVToFile() {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.commaSeparatedText]
-        panel.nameFieldStringValue = (previewTable.map(displayName(for:)) ?? "resultado") + ".csv"
+        panel.nameFieldStringValue = (hasExecutedQuery ? "resultado" : previewTable.map(displayName(for:)) ?? "resultado") + ".csv"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         // The BOM makes Excel read accents as UTF-8.
         let csv = "\u{FEFF}" + ResultExport.csv(headers: resultHeaders, rows: exportRows)
@@ -1290,13 +1535,10 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
     }
 
     func textDidChange(_ notification: Notification) {
-        guard (notification.object as? NSTextView) === queryView else { return }
-        // Persist the editor contents shortly after typing stops.
+        guard notification.object is SQLTextView else { return }
+        // Persist the editors shortly after typing stops.
         saveSQLWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            UserDefaults.standard.set(self.queryView.string, forKey: "pgquery.last-sql")
-        }
+        let work = DispatchWorkItem { [weak self] in self?.saveTabs() }
         saveSQLWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
@@ -1307,7 +1549,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        UserDefaults.standard.set(queryView.string, forKey: "pgquery.last-sql")
+        saveTabs()
     }
 
     /// Cached: the sidebar asks for it once per row and per redraw, and a
@@ -1346,7 +1588,8 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         var indexes = filterBar.filters.apply(headers: resultHeaders, rows: resultRows) { [valueFormatter, resultTypes] raw, column in
             valueFormatter.display(raw, type: column < resultTypes.count ? resultTypes[column] : nil)
         }
-        if hasExecutedQuery, let column = resultSortColumn {
+        // A table preview is sorted by PostgreSQL, over every row.
+        if hasExecutedQuery || structureKind != nil, let column = resultSortColumn {
             indexes.sort { left, right in
                 guard column < resultRows[left].count, column < resultRows[right].count else { return left < right }
                 let comparison = resultRows[left][column].localizedStandardCompare(resultRows[right][column])
@@ -1420,43 +1663,38 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         for (index, header) in resultHeaders.enumerated() {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("result-\(index)"))
             column.title = header
-            column.width = max(120, min(220, CGFloat(header.count * 9 + 24)))
+            var width = max(120, min(220, CGFloat(header.count * 9 + 24)))
+            if structureKind != nil {
+                // Definitions are long; size to the content so they are readable.
+                let longest = resultRows.reduce(header.count) { max($0, index < $1.count ? $1[index].count : 0) }
+                width = max(90, min(760, CGFloat(longest) * 6.8 + 20))
+            }
+            column.width = width
             column.sortDescriptorPrototype = NSSortDescriptor(key: "column-\(index)", ascending: true)
             resultsTableView.addTableColumn(column)
         }
-        filterBar.setHeaders(resultHeaders)
     }
 
     private var filterQueryItem: DispatchWorkItem?
 
-    /// A table opened from the sidebar is only a 500-row preview, so its
-    /// filters are sent to PostgreSQL (debounced) to search every row.
+    /// A table opened from the sidebar is only a page of rows, so its filters
+    /// are sent to PostgreSQL (debounced) to search every row.
     private func filtersChanged() {
         reloadResults()
+        rowLimit = Paging.pageSize
         refreshTablePreview(debounced: true)
     }
 
     private func refreshTablePreview(debounced: Bool) {
-        guard let table = previewTable, !hasExecutedQuery else { return }
+        guard let table = previewTable, !hasExecutedQuery, structureKind == nil else { return }
         filterQueryItem?.cancel()
         let condition = filterBar.filters.sqlCondition
         let column = resultSortColumn.flatMap { $0 < resultHeaders.count ? resultHeaders[$0] : nil }
-        let ascending = resultSortAscending
-        let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.setRunning(true)
-            table.withCString { name in
-                condition.withCString { condition in
-                    if let column {
-                        column.withCString { pg_select_table_sorted(name, condition, $0, ascending) }
-                    } else {
-                        pg_select_table_sorted(name, condition, nil, ascending)
-                    }
-                }
-            }
-        }
+        let sql = Paging.tableSQL(table, condition: condition, sortColumn: column, ascending: resultSortAscending, limit: rowLimit)
+        let limit = rowLimit
+        let item = DispatchWorkItem { [weak self] in self?.send(sql, .table, limit: limit) }
         filterQueryItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + (debounced ? 0.35 : 0), execute: item)
+        if debounced { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item) } else { item.perform() }
     }
 
     private func reloadResults() {
@@ -1470,6 +1708,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         }
         resultsTableView.reloadData()
         filterBar.updateSummary(visible: filteredResultIndexes.count, total: resultRows.count)
+        updateResultActionVisibility()
         updateEmptyState()
     }
 
@@ -1481,7 +1720,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
     }
 
     func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
-        guard tableView === resultsTableView, let descriptor = tableView.sortDescriptors.first,
+        guard !isRestoring, tableView === resultsTableView, let descriptor = tableView.sortDescriptors.first,
               let raw = descriptor.key, let index = Int(raw.replacingOccurrences(of: "column-", with: "")) else { return }
         resultSortColumn = index
         resultSortAscending = descriptor.ascending
@@ -1586,17 +1825,13 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         let quote = { (identifier: String) in "\"" + identifier.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
         let literal = "'" + value.replacingOccurrences(of: "'", with: "''") + "'"
         let sql = "SELECT * FROM \(quote(target[0])).\(quote(target[1])) WHERE \(quote(target[2])) = \(literal) LIMIT 500"
-        openDetailsOnNextResult = true
-        lastExecutedSQL = ""  // errors here do not point into the editor
         resultNote.stringValue = "Abrindo \(displayName(for: target[0] + "." + target[1])) onde \(target[2]) = \(value)…"
         resultNote.toolTip = sql
-        setRunning(true)
-        sql.withCString { pg_query($0) }
+        send(sql, .foreignKey)
     }
 
     @objc private func navigateBack(_ sender: Any?) {
         guard let snapshot = navigationStack.popLast() else { return }
-        openDetailsOnNextResult = false
         apply(snapshot)
         if let row = snapshot.selectedRow, let visible = filteredResultIndexes.firstIndex(of: row) {
             resultsTableView.selectRowIndexes(IndexSet(integer: visible), byExtendingSelection: false)
@@ -1612,9 +1847,11 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         resultForeignKeys = snapshot.foreignKeys
         resultRows = snapshot.rows
         resultNote.stringValue = snapshot.note
+        hasMoreRows = false
         if columnsChanged {
             resultSortColumn = nil
             configureResultColumns()
+            filterBar.setHeaders(resultHeaders)
         }
         reloadResults()
     }
@@ -1665,6 +1902,120 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         toast.show(selected.count == 1 ? "Linha copiada como JSON" : "\(selected.count) linhas copiadas como JSON")
     }
 
+    /// The tab waiting for this answer, or nil when it was superseded.
+    private func claim(_ event: [String: Any]) -> (PendingRequest, EditorTab)? {
+        guard let id = (event["id"] as? NSNumber)?.uint64Value, let request = requests.removeValue(forKey: id) else { return nil }
+        guard let tab = tabs.first(where: { $0.id == request.tab }), tab.pending == id else { refreshRunning(); return nil }
+        tab.pending = nil
+        return (request, tab)
+    }
+
+    private func elapsed(since start: Date) -> String {
+        let seconds = Date().timeIntervalSince(start)
+        return seconds < 1 ? "\(Int(seconds * 1000)) ms" : seconds.formatted(.number.precision(.fractionLength(1))) + " s"
+    }
+
+    private func receive(_ event: [String: Any]) {
+        guard let (request, tab) = claim(event) else { return }
+        var state = tab === activeTab ? currentState() : tab.state
+        if request.kind == .foreignKey {
+            state.filters = []
+            state.sortColumn = nil
+        }
+        state.headers = event["headers"] as? [String] ?? []
+        state.types = event["types"] as? [String] ?? []
+        state.foreignKeys = event["foreign_keys"] as? [[String]] ?? []
+        state.rows = event["rows"] as? [[String]] ?? []
+        state.limit = request.limit
+        state.noteDetail = nil
+        let total = (event["total"] as? NSNumber)?.intValue ?? state.rows.count
+        let count = state.rows.count.formatted()
+        let isTable = request.kind == .table || (request.kind == .more && !state.hasExecutedQuery)
+        if request.kind == .editor { state.hasExecutedQuery = true }
+        let truncated = total > state.rows.count
+        state.hasMore = truncated && request.limit < Paging.maxRows && state.structure == nil
+            && (isTable || (state.hasExecutedQuery && Paging.canRerun(state.sql)))
+        let command = event["note"] as? String ?? ""
+        if state.headers.isEmpty && !command.isEmpty { state.note = command }
+        else if truncated && isTable {
+            state.note = "Primeiras \(count) linhas"
+            // The planner's estimate is only worth showing when it is larger.
+            if state.filters.sqlCondition.isEmpty, let table = state.previewTable, let estimate = tableEstimates[table], estimate > state.rows.count {
+                state.note = "Primeiras \(count) de ≈ \(Int(estimate).formatted()) linhas"
+            }
+        }
+        else if truncated { state.note = "Mostrando \(count) de \(total.formatted()) linhas" }
+        else { state.note = state.rows.count == 1 ? "1 linha" : "\(count) linhas" }
+        state.note += " · " + elapsed(since: request.started)
+        if truncated && request.limit >= Paging.maxRows { state.note += " · limite da tela, refine com WHERE" }
+        if request.kind == .editor { record(state.sql, failed: false) }
+
+        guard tab === activeTab else {
+            tab.state = state
+            refreshRunning()
+            if request.kind == .editor { toast.show("\(title(of: tab)) terminou") }
+            return
+        }
+        let openDetails = request.kind == .foreignKey
+        restore(state)
+        refreshRunning()
+        if openDetails {
+            if resultRows.isEmpty {
+                resultNote.stringValue = "Linha referenciada não encontrada"
+            } else {
+                resultsTableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                showRowDetails(at: filteredResultIndexes.first ?? 0)
+            }
+        }
+    }
+
+    private func receiveError(_ event: [String: Any]) {
+        var message = event["text"] as? String ?? "Falha na consulta"
+        // id 0: the catalog could not be read after connecting.
+        if (event["id"] as? NSNumber)?.uint64Value == 0 {
+            resultNote.stringValue = "Não foi possível carregar as tabelas"
+            resultNote.toolTip = message
+            return
+        }
+        guard let (request, tab) = claim(event) else { return }
+        let cancelled = message.contains("SQLSTATE 57014")
+        if message.contains("SQLSTATE 25006") {
+            message = "Esta conexão está em modo somente leitura, então o comando não foi executado.\n\nPara alterar dados, desmarque “Somente leitura” em Configurações (⌘,).\n\n" + message
+        }
+        var state = tab === activeTab ? currentState() : tab.state
+        let summary = cancelled ? "Consulta cancelada" : (message.components(separatedBy: .newlines).first ?? message)
+        state.note = summary + " · " + elapsed(since: request.started)
+        state.noteDetail = message
+        switch request.kind {
+        case .foreignKey:
+            // Stay on the current results.
+            if !state.navigation.isEmpty { state.navigation.removeLast() }
+            if !cancelled { state.note = "Não foi possível abrir a linha referenciada: " + summary }
+        case .more:
+            state.limit = max(Paging.pageSize, state.rows.count)
+        case .editor, .table:
+            state.headers = []; state.types = []; state.foreignKeys = []; state.rows = []; state.hasMore = false
+        }
+        if request.kind == .editor { record(state.sql, failed: true) }
+
+        guard tab === activeTab else {
+            tab.state = state
+            refreshRunning()
+            toast.show("\(title(of: tab)): \(cancelled ? "cancelada" : "erro")", symbol: "xmark.octagon.fill", tint: .systemRed)
+            return
+        }
+        restore(state)
+        refreshRunning()
+        guard !cancelled, request.kind == .editor || request.kind == .table else { return }
+        let alert = NSAlert()
+        alert.messageText = request.kind == .table ? "Erro ao abrir a tabela" : "Erro ao executar SQL"
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.beginSheetModal(for: window) { [weak self] _ in
+            if request.kind == .editor { self?.highlightErrorPosition(in: message) }
+        }
+    }
+
     @discardableResult
     private func pollBackend() -> Bool {
         guard let pointer = pg_poll() else { return false }
@@ -1680,10 +2031,14 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
             tlsWarningField.isHidden = !hasUnverifiedTLS
             if text.hasPrefix("Conectado") {
                 setConnected(true)
-                saveConnectionURLToDisk(connectionURL)
+                if let connection = unsavedConnection, connection.id == activeConnection?.id {
+                    unsavedConnection = nil
+                    connections.save(connection)
+                    store.write(connections, to: "connections.json")
+                }
                 // The last status has no "Carregando tabelas…"; it also fires
                 // after an automatic reconnect.
-                if !text.contains("Carregando") { toast.show("Conectado · " + connectionDescription().dropFirst(2)) }
+                if !text.contains("Carregando") { toast.show("Conectado · \(activeConnection?.name ?? "")") }
             }
         case "table_stats":
             let rows = event["items"] as? [[String]] ?? []
@@ -1696,62 +2051,29 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
             tableListView.reloadData()
         case "schema":
             let rows = event["items"] as? [[String]] ?? []
-            queryView.engine = SQLCompletionEngine(catalog: SchemaCatalog(rows: rows))
-        case "results", "table_preview":
-            let elapsed = finishRunning()
-            closeRowDetails()
-            hasExecutedQuery = kind == "results"
-            updateResultActionVisibility()
-            apply(ResultSnapshot(headers: event["headers"] as? [String] ?? [], types: event["types"] as? [String] ?? [],
-                                 foreignKeys: event["foreign_keys"] as? [[String]] ?? [], rows: event["rows"] as? [[String]] ?? [],
-                                 note: event["note"] as? String ?? "", selectedRow: nil))
-            if kind == "table_preview", filterBar.filters.sqlCondition.isEmpty, let table = previewTable, let estimate = tableEstimates[table], estimate >= 0 {
-                resultNote.stringValue = "Mostrando \(resultRows.count) · tabela com \(RowEstimate.long(estimate))"
-            }
-            if openDetailsOnNextResult {
-                openDetailsOnNextResult = false
-                if resultRows.isEmpty {
-                    resultNote.stringValue = "Linha referenciada não encontrada"
-                } else {
-                    resultsTableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-                    showRowDetails(at: filteredResultIndexes.first ?? 0)
-                }
-            }
-            if let elapsed { resultNote.stringValue += " · " + elapsed }
+            completionEngine = SQLCompletionEngine(catalog: SchemaCatalog(rows: rows))
+            for tab in tabs { tab.editor.engine = completionEngine }
+        case "results":
+            receive(event)
         case "error":
-            finishRunning()
-            hasExecutedQuery = false
-            updateResultActionVisibility()
-            resultHeaders = []
-            resultRows = []
-            configureResultColumns()
-            reloadResults()
-            resultNote.stringValue = event["text"] as? String ?? "Falha na conexão"
+            requests.removeAll()
+            for tab in tabs { tab.pending = nil }
+            connectionState = "falha na conexão"
+            var state = ResultState()
+            state.note = (event["text"] as? String ?? "Falha na conexão").components(separatedBy: .newlines).first ?? ""
+            state.noteDetail = event["text"] as? String
+            restore(state)
+            refreshRunning()
             setConnected(false)
-        case "query_error" where openDetailsOnNextResult:
-            // Following a foreign key failed: stay on the current results.
-            finishRunning()
-            openDetailsOnNextResult = false
-            navigationStack.removeLast()
-            let message = event["text"] as? String ?? "Falha na consulta"
-            resultNote.stringValue = "Não foi possível abrir a linha referenciada: " + (message.components(separatedBy: .newlines).first ?? message)
-            resultNote.toolTip = message
+            if let text = event["text"] as? String {
+                let alert = NSAlert()
+                alert.messageText = "Não foi possível conectar"
+                alert.informativeText = text
+                alert.alertStyle = .warning
+                if window.attachedSheet == nil { alert.beginSheetModal(for: window) }
+            }
         case "query_error":
-            finishRunning()
-            hasExecutedQuery = false
-            updateResultActionVisibility()
-            resultHeaders = []
-            resultRows = []
-            configureResultColumns()
-            reloadResults()
-            let message = event["text"] as? String ?? "Falha na consulta"
-            resultNote.stringValue = message.components(separatedBy: .newlines).first ?? message
-            resultNote.toolTip = message
-            let alert = NSAlert()
-            alert.messageText = "Erro ao executar SQL"
-            alert.informativeText = message
-            alert.alertStyle = .warning
-            alert.beginSheetModal(for: window) { [weak self] _ in self?.highlightErrorPosition(in: message) }
+            receiveError(event)
         default: break
         }
         return true
