@@ -20,6 +20,9 @@ PgQuery é um cliente desktop para PostgreSQL feito para abrir rápido, ficar le
 ## Destaques
 
 - **Autocomplete que entende o contexto.** Não abre enquanto você digita `SELECT`; aparece quando faz sentido: depois de `.`, ao abrir aspas duplas ou ao escolher a tabela depois de `FROM`/`JOIN`.
+- **Várias conexões** salvas, com nome e cor, e modo **somente leitura** por conexão.
+- **Abas no editor**, **histórico de consultas** e botão **Parar** para cancelar o que está rodando.
+- **Estrutura da tabela:** colunas, índices e constraints a um clique.
 - **Executa a instrução sob o cursor** (`⌘↩`), sem precisar selecionar nem apagar o resto do script.
 - **Resultados legíveis:** datas no formato do seu sistema, `true`/`false` em vez de `t`/`f`, filtros combinados e ordenação por coluna.
 - **Navegação por chave estrangeira:** um clique na seta ao lado de uma FK abre a linha referenciada na outra tabela, com botão de voltar.
@@ -48,7 +51,11 @@ PgQuery é um cliente desktop para PostgreSQL feito para abrir rápido, ficar le
 3. Clique numa tabela para ver as primeiras linhas, ou escreva SQL no editor e pressione `⌘↩`.
 4. Clique numa linha do resultado para abrir o painel de detalhes.
 
-A conexão fica salva e o app reconecta sozinho na próxima abertura (veja [Segurança](#segurança-e-privacidade)). Para trocar de banco, use **Configurações** (`⌘,`).
+A conexão fica salva e o app reconecta sozinho na próxima abertura (veja [Segurança](#segurança-e-privacidade)). **Configurações** (`⌘,`) edita a conexão atual.
+
+### Conexões
+
+O botão no canto superior esquerdo mostra a conexão atual e troca entre as salvas; `⌘N` cria outra. Cada uma tem nome e cor (vermelho para produção, por exemplo) e pode ser marcada como **somente leitura**, o que faz o PostgreSQL recusar `INSERT`, `UPDATE`, `DELETE` e mudanças de estrutura. É uma trava contra enganos, não uma permissão: o próprio SQL pode desligá-la e poolers em modo transação podem ignorá-la. Para garantia real, use um usuário sem permissão de escrita.
 
 ## Editor SQL
 
@@ -100,6 +107,12 @@ Dá para ligar sugestões de colunas enquanto digita em **SQL → Sugerir coluna
 
 Um `;` dentro de string ou comentário não separa instruções.
 
+### Abas, histórico e cancelamento
+
+- **Abas** (`⌘T`, `⌘W`, `⇧⌘T`, `⌘1`–`⌘9`): cada uma guarda seu SQL e seu resultado; o SQL volta na próxima abertura. O resultado de uma consulta demorada chega na aba que a pediu. As consultas rodam uma de cada vez, na mesma sessão do banco.
+- **Parar** (`⌘.`) cancela a consulta em execução no servidor.
+- **Histórico** (`⌘Y`) guarda as últimas 300 consultas executadas no editor, com busca.
+
 ## Resultados
 
 - **Valores formatados:** datas e timestamps no formato do sistema (`timestamptz` no seu fuso), booleanos como `true`/`false` e `NULL` em cinza. O valor original continua disponível no painel de detalhes, nos filtros e ao copiar.
@@ -107,8 +120,9 @@ Um `;` dentro de string ou comentário não separa instruções.
 - **Ordenação:** clique no cabeçalho da coluna.
 - **Detalhes da linha:** clique numa linha para abrir o painel lateral com cada coluna, seu tipo e o valor completo.
 - **Foreign keys:** colunas com chave estrangeira mostram uma seta; ela abre a linha referenciada e o botão **Voltar** retorna ao resultado anterior.
-- **Copiar:** dê um **duplo clique numa célula** para copiar o valor dela (como veio do banco, sem formatação). Para várias linhas, selecione e use `⌘C` para copiar uma **tabela Markdown** pronta para colar no Linear, GitHub ou Notion (o Slack não renderiza tabelas Markdown e mostra o texto cru). o botão **Exportar** copia o resultado inteiro como **Markdown**, **JSON** ou **CSV**, ou baixa um arquivo CSV, e o menu de contexto também copia as linhas selecionadas como **JSON**.
-- O resultado mostra até **500 linhas** (e 2 MiB); o rodapé avisa quando há mais. Nas tabelas abertas pela barra lateral, filtros e ordenação pelo cabeçalho consideram toda a tabela antes desse limite.
+- **Copiar:** dê um **duplo clique numa célula** para copiar o valor dela (como veio do banco, sem formatação). Para várias linhas, selecione e use `⌘C` para copiar uma **tabela Markdown** pronta para colar no Linear, GitHub ou Notion (o Slack não renderiza tabelas Markdown e mostra o texto cru). O botão **Exportar** copia o resultado carregado como **Markdown**, **JSON** ou **CSV**, ou baixa um arquivo CSV, e o menu de contexto também copia as linhas selecionadas como **JSON**.
+- O resultado carrega **500 linhas** por vez, até 10.000, com **Carregar mais**. Numa consulta do editor, isso só vale para um `SELECT` (ou `WITH`/`TABLE`/`VALUES`) sozinho, que é executado de novo dentro de uma transação somente leitura. Nas tabelas abertas pela barra lateral, filtros e ordenação pelo cabeçalho consideram a tabela inteira.
+- **Estrutura:** ao abrir uma tabela, alterne entre **Dados**, **Colunas**, **Índices** e **Constraints**.
 
 ## Atalhos
 
@@ -127,22 +141,27 @@ Um `;` dentro de string ou comentário não separa instruções.
 | `⌘+` `⌘-` `⌘0` | Aumentar, diminuir e restaurar a fonte |
 | `⌘C` | Copiar as linhas selecionadas como tabela Markdown |
 | `⌘K` | Limpar resultado e filtros |
-| `⌘,` | Configurações de conexão |
+| `⌘.` | Cancelar a consulta |
+| `⌘T` / `⌘W` / `⇧⌘T` | Nova aba, fechar e reabrir |
+| `⌘1` – `⌘9` | Ir para a aba |
+| `⌘Y` | Histórico de consultas |
+| `⌘N` | Nova conexão |
+| `⌘,` | Editar a conexão atual |
 
 Os botões mostram o atalho ao lado do nome.
 
 ## Segurança e privacidade
 
 - **Nada sai da sua máquina:** o app só conversa com o banco que você configurar e com o feed público de atualizações no GitHub. Não há telemetria.
-- **A conexão fica salva em um arquivo local:** `~/Library/Application Support/PgQuery/connection.txt`, com permissão restrita ao seu usuário. O arquivo **não é criptografado** e pode conter a senha do banco; proteja sua conta do macOS e apague o arquivo para esquecer a conexão.
+- **As conexões e o histórico ficam em arquivos locais:** `connections.json` e `history.json`, em `~/Library/Application Support/PgQuery/`, com permissão restrita ao seu usuário. Eles **não são criptografados**: o primeiro contém as URLs (com senha) e o segundo o SQL executado. **Excluir…** apaga uma conexão e **Limpar histórico…** apaga o histórico.
 - **TLS:** `sslmode=require` criptografa a conexão **sem validar o certificado** do servidor, como o `psql` (o rodapé avisa). `verify-ca` e `verify-full` validam o certificado e o nome do servidor; `prefer` tenta usar TLS quando o servidor oferece; `disable` desliga o TLS.
 - **Supabase:** se a sua rede não tem IPv6, use a URL do *Session Pooler* (porta 5432) em vez do endereço direto `db.<ref>.supabase.co`; o app sugere isso quando a conexão falha por rede.
 - A URL é ocultada por padrão nas configurações; use **Mostrar URL** para ver.
 
 ## Limitações conhecidas
 
-- Somente PostgreSQL, com **uma conexão** e **um editor** por vez.
-- Não edita dados nas tabelas, não tem túnel SSH nem exportação para CSV (por enquanto só copiar como TSV/JSON).
+- Somente PostgreSQL, com uma conexão ativa por vez.
+- Não edita dados nas tabelas e não tem túnel SSH.
 - Scripts com várias instruções mostram as linhas de todas juntas, sob as colunas da primeira; use `⌘↩` para rodar uma por vez.
 - A interface está apenas em **português**.
 - Apenas **Apple Silicon**.
@@ -169,6 +188,8 @@ scripts/test-editor.sh
 ```
 src/lib.rs               núcleo em Rust: conexão, consultas, catálogo (API C + eventos JSON)
 macos/PgQuery.swift      janela principal, barra lateral, resultados, detalhes, menus
+macos/Models.swift       conexões salvas, histórico, paginação e SQL de estrutura
+macos/TabBar.swift · ConnectionViews.swift · HistoryPanel.swift
 macos/SQLLexer.swift     tokenizador PostgreSQL (strings, $$, comentários, parâmetros)
 macos/SQLCompletion.swift  motor de autocomplete (contexto, aliases, CTEs, ranking)
 macos/SQLTextView.swift  editor: pares, indentação, comentários, execução, erros
@@ -177,7 +198,7 @@ macos/ResultFilter*.swift · ValueFormatter.swift · KeyCap.swift · HoverScroll
 macos/Tests/main.swift   testes (executados por scripts/test-editor.sh)
 ```
 
-O Swift chama o Rust por uma API C pequena (`pg_connect`, `pg_query`, `pg_select_table`, `pg_poll`, `pg_set_notify`); o Rust roda num thread próprio e avisa a interface quando há resultado, então a UI nunca trava esperando o banco.
+O Swift chama o Rust por uma API C pequena (`pg_connect`, `pg_query`, `pg_cancel`, `pg_poll`, `pg_set_notify`); o Rust roda num thread próprio e avisa a interface quando há resultado, então a UI nunca trava esperando o banco.
 
 O ícone vetorial está em `macos/AppIcon.svg`; `macos/make-icon.swift` gera os tamanhos nativos.
 
