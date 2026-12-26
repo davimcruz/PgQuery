@@ -45,7 +45,7 @@ final class ConnectionPill: PointerButton {
         needsDisplay = true
     }
 
-    override var intrinsicContentSize: NSSize { NSSize(width: 230, height: 42) }
+    override var intrinsicContentSize: NSSize { NSSize(width: 230, height: 46) }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -60,15 +60,15 @@ final class ConnectionPill: PointerButton {
         NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.14 : hovering ? 0.10 : 0.05).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10).fill()
 
-        let badge = NSRect(x: 7, y: (bounds.height - 28) / 2, width: 28, height: 28)
+        let badge = NSRect(x: 9, y: (bounds.height - 28) / 2, width: 28, height: 28)
         color.color.setFill()
         NSBezierPath(roundedRect: badge, xRadius: 7, yRadius: 7).fill()
         draw(symbol: "cylinder.split.1x2.fill", size: 13, tint: .white, centeredAt: NSPoint(x: badge.midX, y: badge.midY))
-        draw(symbol: "chevron.up.chevron.down", size: 10, tint: .secondaryLabelColor, centeredAt: NSPoint(x: bounds.maxX - 14, y: bounds.midY))
+        draw(symbol: "chevron.up.chevron.down", size: 10, tint: .secondaryLabelColor, centeredAt: NSPoint(x: bounds.maxX - 16, y: bounds.midY))
 
-        let left = badge.maxX + 9, width = bounds.maxX - 28 - left
+        let left = badge.maxX + 10, width = bounds.maxX - 30 - left
         let style = NSMutableParagraphStyle()
-        style.lineBreakMode = .byTruncatingTail
+        style.lineBreakMode = .byTruncatingMiddle  // keeps a host's domain visible
         func line(_ text: String, x: CGFloat, fromTop: CGFloat, height: CGFloat, font: NSFont, color: NSColor) {
             let y = isFlipped ? fromTop : bounds.height - fromTop - height
             (text as NSString).draw(with: NSRect(x: x, y: y, width: left + width - x, height: height),
@@ -76,10 +76,10 @@ final class ConnectionPill: PointerButton {
                                     attributes: [.font: font, .foregroundColor: color, .paragraphStyle: style], context: nil)
         }
         let twoLines = !detail.isEmpty
-        line(name, x: left, fromTop: twoLines ? 5 : 13, height: 17, font: .systemFont(ofSize: 13, weight: .semibold), color: .labelColor)
+        line(name, x: left, fromTop: twoLines ? 7 : 15, height: 17, font: .systemFont(ofSize: 13, weight: .semibold), color: .labelColor)
         guard twoLines else { return }
-        if locked { draw(symbol: "lock.fill", size: 9, tint: .secondaryLabelColor, centeredAt: NSPoint(x: left + 4, y: isFlipped ? 29 : bounds.height - 29)) }
-        line(detail, x: locked ? left + 12 : left, fromTop: 22, height: 15, font: .systemFont(ofSize: 11), color: .secondaryLabelColor)
+        if locked { draw(symbol: "lock.fill", size: 9, tint: .secondaryLabelColor, centeredAt: NSPoint(x: left + 4, y: isFlipped ? 31 : bounds.height - 31)) }
+        line(detail, x: locked ? left + 12 : left, fromTop: 24, height: 15, font: .systemFont(ofSize: 11), color: .secondaryLabelColor)
     }
 
     private func draw(symbol: String, size: CGFloat, tint: NSColor, centeredAt center: NSPoint) {
