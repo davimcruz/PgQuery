@@ -198,5 +198,45 @@ check(ResultExport.csv(headers: ["a", "b"], rows: [["x,y", "say \"hi\""], ["NULL
 check(ResultExport.json(headers: ["id", "n"], rows: [["1", "NULL"]]) == "[\n  {\n    \"id\": \"1\",\n    \"n\": null\n  }\n]", "JSON keeps column order and null")
 check(ResultExport.json(headers: ["id"], rows: []) == "[]", "empty JSON result")
 
+// MARK: Models
+do {
+    check(Paging.canRerun("select * from t"), "plain select can be re-run")
+    check(Paging.canRerun("-- x\n(SELECT 1) UNION (SELECT 2);"), "parenthesized union can be re-run")
+    check(Paging.canRerun("with a as (select 1) select * from a"), "CTE can be re-run (inside a read-only transaction)")
+    check(!Paging.canRerun("update t set a = 1 returning *"), "writes are never re-run")
+    check(!Paging.canRerun("select 1; delete from t"), "scripts are never re-run")
+    check(!Paging.canRerun(""), "empty SQL")
+    check(Paging.tableSQL("public.a\"b", condition: "x = 1", sortColumn: "c", ascending: false, limit: 500)
+          == "SELECT * FROM \"public\".\"a\"\"b\" WHERE x = 1 ORDER BY \"c\" DESC LIMIT 501", "table preview SQL")
+    check(Paging.structureSQL("public.o'k", kind: .indexes).contains("'\"public\".\"o''k\"'::pg_catalog.regclass"), "structure SQL escapes the name")
+
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pgquery-tests-\(UUID().uuidString)")
+    let store = LocalStore(directory: folder)
+    check(store.loadConnections().items.isEmpty, "no saved connections on a fresh install")
+    try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try! "postgresql://u:p@host:5432/shop\n".write(to: folder.appendingPathComponent("connection.txt"), atomically: true, encoding: .utf8)
+    let migrated = store.loadConnections()
+    check(migrated.active?.url == "postgresql://u:p@host:5432/shop", "old connection is migrated")
+    check(migrated.active?.name == "shop · host", "migrated name has no password: \(migrated.active?.name ?? "")")
+    check(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("connection.txt").path), "old file removed after migration")
+    check(store.loadConnections() == migrated, "migration survives a reload")
+    let mode = try! FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent("connections.json").path)[.posixPermissions] as! Int
+    check(mode == 0o600, "connections file is private")
+    var list = migrated
+    list.save(SavedConnection(id: "2", name: "prod", url: "postgresql://x", color: .red, readOnly: true))
+    check(list.active?.name == "prod" && list.items.count == 2, "saving selects the connection")
+    list.remove(id: "2")
+    check(list.active?.name == "shop · host", "removing the active one falls back to the first")
+    try? FileManager.default.removeItem(at: folder)
+
+    var history: [HistoryEntry] = []
+    history.record(HistoryEntry(sql: "a", date: Date(), connection: "x"))
+    history.record(HistoryEntry(sql: "b", date: Date(), connection: "x"))
+    history.record(HistoryEntry(sql: "a", date: Date(), connection: "x"))
+    check(history.map(\.sql) == ["a", "b"], "history moves a repeated query to the top")
+    for index in 0..<400 { history.record(HistoryEntry(sql: "\(index)", date: Date(), connection: "x")) }
+    check(history.count == [HistoryEntry].historyLimit, "history is capped")
+}
+
 print(failures == 0 ? "✓ \(passed) checks passed" : "\(failures) failed, \(passed) passed")
 exit(failures == 0 ? 0 : 1)
