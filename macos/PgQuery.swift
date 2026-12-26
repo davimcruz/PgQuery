@@ -388,7 +388,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         connectionPill.action = #selector(showConnectionMenu(_:))
         let settingsButton = PointerButton(title: "Configurações", target: self, action: #selector(openSettingsFromMenu(_:)))
         settingsButton.bezelStyle = .rounded
-        settingsButton.showShortcut("⌘", ",")
+        settingsButton.toolTip = "Editar a conexão atual (⌘,)"
         applyRoundedCorners(settingsButton)
         let connectedSpacer = NSView()  // pushes the button to the right edge
         connectedSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
@@ -553,8 +553,6 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         let copyButton = PointerButton(title: "Exportar", target: self, action: #selector(showExportMenu(_:)))
         copyResultsButton = copyButton
         copyButton.bezelStyle = .rounded
-        copyButton.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)
-        copyButton.imagePosition = .imageTrailing
         clearButton.isHidden = true
         copyButton.isHidden = true
         stopButton.target = self
@@ -570,7 +568,6 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         historyButton.target = self
         historyButton.action = #selector(showHistory(_:))
         historyButton.bezelStyle = .rounded
-        historyButton.showShortcut("⌘", "Y")
         historyButton.toolTip = "Consultas executadas (⌘Y)"
         historyPanel.onOpen = { [weak self] entry in self?.openFromHistory(entry) }
         historyPanel.onClear = { [weak self] in self?.confirmClearHistory() }
@@ -613,6 +610,8 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
         main.orientation = .vertical
         main.alignment = .leading
         main.spacing = 10
+        main.setCustomSpacing(12, after: editorHost)
+        main.setCustomSpacing(16, after: controls)
         main.translatesAutoresizingMaskIntoConstraints = false
 
         let lower = NSStackView(views: [sidebar, main])
@@ -669,7 +668,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
             detailPanel.bottomAnchor.constraint(equalTo: appShell.bottomAnchor),
             footer.widthAnchor.constraint(equalTo: root.widthAnchor),
             connectionArea.widthAnchor.constraint(equalTo: root.widthAnchor),
-            connectionArea.heightAnchor.constraint(equalToConstant: 36),
+            connectionArea.heightAnchor.constraint(equalToConstant: 46),
             connectionBar.leadingAnchor.constraint(equalTo: connectionArea.leadingAnchor),
             connectionBar.trailingAnchor.constraint(equalTo: connectionArea.trailingAnchor),
             connectionBar.topAnchor.constraint(equalTo: connectionArea.topAnchor),
@@ -679,7 +678,7 @@ final class PgQueryApp: NSObject, NSApplicationDelegate, NSTextViewDelegate, NST
             connectedBar.topAnchor.constraint(equalTo: connectionArea.topAnchor),
             connectedBar.bottomAnchor.constraint(equalTo: connectionArea.bottomAnchor),
             lower.widthAnchor.constraint(equalTo: root.widthAnchor),
-            lower.heightAnchor.constraint(equalTo: root.heightAnchor, constant: -78),
+            lower.heightAnchor.constraint(equalTo: root.heightAnchor, constant: -88),
             sidebar.widthAnchor.constraint(equalToConstant: 230),
             sidebar.heightAnchor.constraint(equalTo: lower.heightAnchor),
             main.widthAnchor.constraint(equalTo: lower.widthAnchor, constant: -242),
